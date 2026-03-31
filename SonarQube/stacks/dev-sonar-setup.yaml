@@ -1,0 +1,159 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Dev SonarQube platform — nested stacks for RDS, ALB (SonarQube), and EC2. Security groups live in this root stack. Package with aws cloudformation package before deploy.
+
+Parameters:
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Must match dev for this template name; change Default/AllowedValues for prod-sibling stacks.
+
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: Existing VPC ID.
+
+  AlbSubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: Public or ALB-facing subnets in at least two AZs.
+
+  DatabaseSubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: Private subnets in at least two AZs for RDS.
+
+  AppSubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: Subnets for SonarQube EC2 (typically private; needs NAT for pulls if no public IP).
+
+  AllowedHttpCidr:
+    Type: String
+    Default: 0.0.0.0/0
+    Description: CIDR allowed to reach the ALB on port 80.
+
+  SshIngressCidr:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^(([0-9]{1,3}\.){3}[0-9]{1,3}/[0-9]{1,2})$'
+    Description: Optional CIDR for SSH (22) to EC2; leave empty to disable.
+
+  DbName:
+    Type: String
+    Default: sonarqube
+
+  LatestAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/canonical/ubuntu/server/jammy/stable/current/amd64/hvm/ebs-gp3/ami-id
+    Description: Ubuntu 22.04 LTS (Jammy) x86_64; passed to the EC2 nested stack.
+
+  PostgresEngineVersion:
+    Type: String
+    Default: '16.3'
+
+Conditions:
+  SshEnabled: !Not [!Equals [!Ref SshIngressCidr, '']]
+
+Resources:
+  AlbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: !Sub 'ALB SonarQube ${Environment}'
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: !Ref AllowedHttpCidr
+      SecurityGroupEgress:
+        - IpProtocol: -1
+          CidrIp: 0.0.0.0/0
+
+  Ec2SecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: !Sub 'SonarQube EC2 ${Environment}'
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 9000
+          ToPort: 9000
+          SourceSecurityGroupId: !Ref AlbSecurityGroup
+      SecurityGroupEgress:
+        - IpProtocol: -1
+          CidrIp: 0.0.0.0/0
+
+  Ec2SshIngress:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: SshEnabled
+    Properties:
+      GroupId: !Ref Ec2SecurityGroup
+      IpProtocol: tcp
+      FromPort: 22
+      ToPort: 22
+      CidrIp: !Ref SshIngressCidr
+
+  RdsSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: !Sub 'SonarQube RDS ${Environment}'
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 5432
+          ToPort: 5432
+          SourceSecurityGroupId: !Ref Ec2SecurityGroup
+      SecurityGroupEgress:
+        - IpProtocol: -1
+          CidrIp: 0.0.0.0/0
+
+  SonarQubeNested:
+    Type: AWS::CloudFormation::Stack
+    Properties:
+      TemplateURL: ../templates/sonarqube.yaml
+      Parameters:
+        Environment: !Ref Environment
+        VpcId: !Ref VpcId
+        AlbSubnetIds: !Join [',', !Ref AlbSubnetIds]
+        AlbSecurityGroupId: !Ref AlbSecurityGroup
+
+  RdsNested:
+    Type: AWS::CloudFormation::Stack
+    Properties:
+      TemplateURL: ../templates/rds.yaml
+      Parameters:
+        Environment: !Ref Environment
+        DatabaseSubnetIds: !Join [',', !Ref DatabaseSubnetIds]
+        DbName: !Ref DbName
+        PostgresEngineVersion: !Ref PostgresEngineVersion
+        RdsSecurityGroupId: !Ref RdsSecurityGroup
+
+  Ec2Nested:
+    Type: AWS::CloudFormation::Stack
+    Properties:
+      TemplateURL: ../templates/ec2.yaml
+      Parameters:
+        Environment: !Ref Environment
+        AppSubnetIds: !Join [',', !Ref AppSubnetIds]
+        Ec2SecurityGroupId: !Ref Ec2SecurityGroup
+        LatestAmiId: !Ref LatestAmiId
+        RdsAddress: !GetAtt RdsNested.Outputs.RdsAddress
+        DbSecretArn: !GetAtt RdsNested.Outputs.DbSecretArn
+        DbName: !Ref DbName
+        TargetGroupArn: !GetAtt SonarQubeNested.Outputs.TargetGroupArn
+
+Outputs:
+  SonarQubeUrl:
+    Description: SonarQube UI via ALB (set SONAR_HOST_URL in GitHub to this http URL unless you terminate TLS elsewhere).
+    Value: !Sub
+      - 'http://${AlbDns}'
+      - AlbDns: !GetAtt SonarQubeNested.Outputs.AlbDnsName
+
+  AlbDnsName:
+    Value: !GetAtt SonarQubeNested.Outputs.AlbDnsName
+
+  RdsAddress:
+    Value: !GetAtt RdsNested.Outputs.RdsAddress
+
+  DbSecretArn:
+    Value: !GetAtt RdsNested.Outputs.DbSecretArn
+
+  Ec2InstanceId:
+    Value: !GetAtt Ec2Nested.Outputs.InstanceId

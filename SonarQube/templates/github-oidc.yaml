@@ -1,0 +1,86 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: IAM OIDC for GitHub Actions (example deploy role); tighten the inline policy for least privilege.
+
+Parameters:
+  Environment:
+    Type: String
+    AllowedValues: [dev, staging, prod]
+    Description: Environment label (naming only).
+
+  GitHubOrg:
+    Type: String
+    Description: GitHub organization or username (repo owner).
+
+  GitHubRepo:
+    Type: String
+    Description: Repository name only (no org prefix).
+
+  OIDCProviderArn:
+    Type: String
+    Default: ''
+    Description: Existing OIDC provider ARN for token.actions.githubusercontent.com (leave empty to create one in this stack).
+
+Conditions:
+  CreateOidcProvider: !Equals [!Ref OIDCProviderArn, '']
+
+Resources:
+  GitHubOidcProvider:
+    Type: AWS::IAM::OIDCProvider
+    Condition: CreateOidcProvider
+    Properties:
+      Url: https://token.actions.githubusercontent.com
+      ClientIdList:
+        - sts.amazonaws.com
+      ThumbprintList:
+        - 6938fd4d98bab03faadb97b34396831e3780aea1
+        - 1c58a3a8518e8759bf075b76b750d4f2df264fcd
+
+  GitHubActionsRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !If
+                - CreateOidcProvider
+                - !GetAtt GitHubOidcProvider.Arn
+                - !Ref OIDCProviderArn
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+              StringLike:
+                token.actions.githubusercontent.com:sub: !Sub 'repo:${GitHubOrg}/${GitHubRepo}:*'
+      Policies:
+        - PolicyName: !Sub 'CfnAndCompute-${Environment}'
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: CloudFormation
+                Effect: Allow
+                Action:
+                  - cloudformation:*
+                  - iam:PassRole
+                Resource: '*'
+              - Sid: DeployShape
+                Effect: Allow
+                Action:
+                  - ec2:*
+                  - elasticloadbalancing:*
+                  - rds:*
+                  - secretsmanager:*
+                  - logs:*
+                Resource: '*'
+
+Outputs:
+  OidcProviderArn:
+    Value: !If
+      - CreateOidcProvider
+      - !GetAtt GitHubOidcProvider.Arn
+      - !Ref OIDCProviderArn
+
+  GitHubActionsRoleArn:
+    Description: Set as AWS_ROLE_ARN in GitHub Actions for aws-actions/configure-aws-credentials.
+    Value: !GetAtt GitHubActionsRole.Arn

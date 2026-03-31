@@ -1,0 +1,10 @@
+[
+  { "ParameterKey": "Environment", "ParameterValue": "prod" },
+  { "ParameterKey": "VpcId", "ParameterValue": "vpc-REPLACE_WITH_YOUR_VPC" },
+  { "ParameterKey": "AlbSubnetIds", "ParameterValue": "subnet-REPLACE_PUBLIC_A,subnet-REPLACE_PUBLIC_B" },
+  { "ParameterKey": "DatabaseSubnetIds", "ParameterValue": "subnet-REPLACE_DB_A,subnet-REPLACE_DB_B" },
+  { "ParameterKey": "AppSubnetIds", "ParameterValue": "subnet-REPLACE_APP_A,subnet-REPLACE_APP_B" },
+  { "ParameterKey": "AllowedHttpCidr", "ParameterValue": "203.0.113.0/24" },
+  { "ParameterKey": "SshIngressCidr", "ParameterValue": "" },
+  { "ParameterKey": "PostgresEngineVersion", "ParameterValue": "16.3" }
+]

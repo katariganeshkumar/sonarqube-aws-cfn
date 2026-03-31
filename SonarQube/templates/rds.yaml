@@ -1,0 +1,87 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: SonarQube PostgreSQL RDS (subnet group, secret, instance). Expects RdsSecurityGroup in parent stack.
+
+Parameters:
+  Environment:
+    Type: String
+    AllowedValues: [dev, staging, prod]
+
+  DatabaseSubnetIds:
+    Type: CommaDelimitedList
+    Description: Private subnets in at least two AZs for the RDS subnet group.
+
+  DbName:
+    Type: String
+    Default: sonarqube
+
+  PostgresEngineVersion:
+    Type: String
+    Default: '16.3'
+
+  RdsSecurityGroupId:
+    Type: AWS::EC2::SecurityGroup::Id
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+
+Mappings:
+  EnvSizing:
+    dev:
+      DbClass: db.t3.micro
+      AllocatedStorage: 20
+    staging:
+      DbClass: db.t3.small
+      AllocatedStorage: 50
+    prod:
+      DbClass: db.t3.medium
+      AllocatedStorage: 100
+
+Resources:
+  DbSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub 'sonarqube/${Environment}/rds-master'
+      Description: Master credentials for SonarQube RDS
+      GenerateSecretString:
+        SecretStringTemplate: '{"username": "sonaradmin"}'
+        GenerateStringKey: password
+        PasswordLength: 32
+        ExcludeCharacters: '"@/\'
+
+  DbSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: !Sub 'SonarQube ${Environment}'
+      SubnetIds: !Ref DatabaseSubnetIds
+
+  RdsInstance:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Snapshot
+    UpdateReplacePolicy: Snapshot
+    Properties:
+      DBInstanceIdentifier: !Sub 'sonarqube-${Environment}'
+      Engine: postgres
+      EngineVersion: !Ref PostgresEngineVersion
+      DBName: !Ref DbName
+      MasterUsername: sonaradmin
+      ManageMasterUserPassword: false
+      MasterUserPassword: !Sub '{{resolve:secretsmanager:${DbSecret}:SecretString:password}}'
+      DBInstanceClass: !FindInMap [EnvSizing, !Ref Environment, DbClass]
+      AllocatedStorage: !FindInMap [EnvSizing, !Ref Environment, AllocatedStorage]
+      MaxAllocatedStorage: 200
+      StorageType: gp3
+      StorageEncrypted: true
+      VPCSecurityGroups:
+        - !Ref RdsSecurityGroupId
+      DBSubnetGroupName: !Ref DbSubnetGroup
+      BackupRetentionPeriod: !If [IsProd, 7, 1]
+      MultiAZ: !If [IsProd, true, false]
+      PubliclyAccessible: false
+      DeletionProtection: !If [IsProd, true, false]
+
+Outputs:
+  RdsAddress:
+    Value: !GetAtt RdsInstance.Endpoint.Address
+
+  DbSecretArn:
+    Value: !Ref DbSecret

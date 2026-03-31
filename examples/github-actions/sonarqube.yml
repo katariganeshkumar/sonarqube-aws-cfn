@@ -1,0 +1,53 @@
+# SonarQube scan in CI. Copy this file to .github/workflows/sonarqube.yml in your repo.
+# Add GitHub secrets: SONAR_TOKEN (SonarQube user token), SONAR_HOST_URL (your SonarQube URL).
+#
+# If `gh` push fails with "workflow scope", run: gh auth refresh -s workflow
+
+name: SonarQube
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main]
+
+jobs:
+  sonar:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: SonarQube Scan
+        uses: SonarSource/sonarqube-scan-action@v4
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+
+  # Optional: deploy / update AWS from GitHub using OIDC (deploy github-oidc.yaml first).
+  # deploy-aws:
+  #   if: github.ref == 'refs/heads/main'
+  #   needs: [sonar]
+  #   runs-on: ubuntu-latest
+  #   permissions:
+  #     id-token: write
+  #     contents: read
+  #   steps:
+  #     - uses: actions/checkout@v4
+  #     - uses: aws-actions/configure-aws-credentials@v4
+  #       with:
+  #         role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+  #         aws-region: ${{ vars.AWS_REGION }}
+  #     - run: |
+  #         aws cloudformation package \
+  #           --template-file SonarQube/stacks/dev-sonar-setup.yaml \
+  #           --s3-bucket ${{ secrets.CFN_TEMPLATE_BUCKET }} \
+  #           --output-template-file packaged.yaml
+  #         aws cloudformation deploy \
+  #           --stack-name dev-sonar-setup \
+  #           --template-file packaged.yaml \
+  #           --capabilities CAPABILITY_IAM \
+  #           --parameter-overrides file://parameters/prod.json

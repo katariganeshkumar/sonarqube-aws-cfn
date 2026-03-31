@@ -1,0 +1,140 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: SonarQube EC2 on Ubuntu — IAM, launch template (Docker + SonarQube), instance, ALB target registration.
+
+Parameters:
+  Environment:
+    Type: String
+    AllowedValues: [dev, staging, prod]
+
+  AppSubnetIds:
+    Type: CommaDelimitedList
+    Description: Subnets for the SonarQube instance (typically private).
+
+  Ec2SecurityGroupId:
+    Type: AWS::EC2::SecurityGroup::Id
+
+  LatestAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/canonical/ubuntu/server/jammy/stable/current/amd64/hvm/ebs-gp3/ami-id
+    Description: Ubuntu Server 22.04 LTS (Jammy) x86_64 HVM EBS gp3 via public SSM; override if needed for your region.
+
+  RdsAddress:
+    Type: String
+    Description: RDS endpoint hostname from the RDS nested stack.
+
+  DbSecretArn:
+    Type: String
+    Description: Secrets Manager ARN for the RDS master secret.
+
+  DbName:
+    Type: String
+    Default: sonarqube
+
+  TargetGroupArn:
+    Type: String
+    Description: Target group ARN from the SonarQube (ALB) nested stack.
+
+Mappings:
+  EnvSizing:
+    dev:
+      Ec2Type: t3.medium
+    staging:
+      Ec2Type: t3.large
+    prod:
+      Ec2Type: t3.xlarge
+
+Resources:
+  Ec2InstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Policies:
+        - PolicyName: ReadSonarDbSecret
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - secretsmanager:GetSecretValue
+                Resource: !Ref DbSecretArn
+
+  Ec2InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles:
+        - !Ref Ec2InstanceRole
+
+  SonarQubeLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateName: !Sub 'sonarqube-${Environment}-lt'
+      LaunchTemplateData:
+        ImageId: !Ref LatestAmiId
+        InstanceType: !FindInMap [EnvSizing, !Ref Environment, Ec2Type]
+        IamInstanceProfile:
+          Arn: !GetAtt Ec2InstanceProfile.Arn
+        SecurityGroupIds:
+          - !Ref Ec2SecurityGroupId
+        UserData:
+          Fn::Base64:
+            Fn::Sub:
+              - |
+                #!/bin/bash
+                set -euo pipefail
+                export DEBIAN_FRONTEND=noninteractive
+                apt-get update -qq
+                apt-get install -y docker.io jq awscli
+                systemctl enable --now docker
+                usermod -aG docker ubuntu || true
+                RDS_HOST="${RDS_ADDR}"
+                for i in $(seq 1 90); do
+                  if timeout 2 bash -c "</dev/tcp/${!RDS_HOST}/5432" 2>/dev/null; then break; fi
+                  sleep 10
+                done
+                SECRET_JSON=$(aws secretsmanager get-secret-value --secret-id "${DB_SECRET_ARN}" --region "${AWS_REGION_VAL}" --query SecretString --output text)
+                DB_USER=$(echo "${!SECRET_JSON}" | jq -r .username)
+                DB_PASS=$(echo "${!SECRET_JSON}" | jq -r .password)
+                docker pull sonarqube:lts-community
+                docker rm -f sonarqube 2>/dev/null || true
+                docker run -d --name sonarqube --restart always \
+                  -p 9000:9000 \
+                  -e SONAR_JDBC_URL="jdbc:postgresql://${RDS_ADDR}:5432/${DB_NAME_VAL}" \
+                  -e SONAR_JDBC_USERNAME="${!DB_USER}" \
+                  -e SONAR_JDBC_PASSWORD="${!DB_PASS}" \
+                  sonarqube:lts-community
+              - RDS_ADDR: !Ref RdsAddress
+                DB_SECRET_ARN: !Ref DbSecretArn
+                AWS_REGION_VAL: !Ref AWS::Region
+                DB_NAME_VAL: !Ref DbName
+
+  SonarQubeInstance:
+    Type: AWS::EC2::Instance
+    Properties:
+      LaunchTemplate:
+        LaunchTemplateId: !Ref SonarQubeLaunchTemplate
+        Version: !GetAtt SonarQubeLaunchTemplate.LatestVersionNumber
+      SubnetId: !Select [0, !Ref AppSubnetIds]
+
+  AlbTargetAttachment:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroupAttachment
+    Metadata:
+      cfn-lint:
+        config:
+          ignore_checks:
+            - E3006
+    Properties:
+      TargetGroupArn: !Ref TargetGroupArn
+      TargetId: !Ref SonarQubeInstance
+      Port: 9000
+
+Outputs:
+  InstanceId:
+    Value: !Ref SonarQubeInstance
