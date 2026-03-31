@@ -1,5 +1,5 @@
 # SonarQube scan in CI. Copy this file to .github/workflows/sonarqube.yml in your repo.
-# Add GitHub secrets: SONAR_TOKEN (SonarQube user token), SONAR_HOST_URL (your SonarQube URL).
+# Add GitHub secrets: SONAR_TOKEN, SONAR_HOST_URL (use stack CloudFrontUrl for public HTTPS, or SonarQubeUrl if the runner is in the VPC).
 #
 # If `gh` push fails with "workflow scope", run: gh auth refresh -s workflow
 
@@ -50,4 +50,4 @@ jobs:
   #           --stack-name dev-sonar-setup \
   #           --template-file packaged.yaml \
   #           --capabilities CAPABILITY_IAM \
-  #           --parameter-overrides file://parameters/prod.json
+  #           --parameter-overrides file://parameters/dev.json

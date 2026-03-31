@@ -1,67 +1,82 @@
 # SonarQube on AWS (nested CloudFormation)
 
-This repository defines a **SonarQube** deployment on **EC2 (Ubuntu 22.04)** with **Amazon RDS for PostgreSQL**, an **Application Load Balancer**, and optional **GitHub Actions** integration. The VPC is **not** created here—you supply an existing VPC and subnets.
+This repository defines a **dev-only** **SonarQube** deployment on **EC2 (Ubuntu 22.04)** with **Amazon RDS for PostgreSQL**. By default (**`EnableCloudFront`** = **`true`**) it also creates an **internal Application Load Balancer** and a **CloudFront** distribution using a **VPC origin**, so you get a public **HTTPS** URL on **`https://<id>.cloudfront.net`**. You can still use **`http://<private-ip>:9000`** from the VPC (**`SonarQubeIngressCidr`**). An optional **EC2 Instance Connect Endpoint** supports **SSH** without a bastion. Optional **GitHub Actions** self-hosted runners are supported.
 
 ## Architecture
 
 | Piece | Template | Role |
 |--------|-----------|------|
 | **RDS** | `SonarQube/templates/rds.yaml` | PostgreSQL, Secrets Manager master secret, DB subnet group |
-| **SonarQube (ALB)** | `SonarQube/templates/sonarqube.yaml` | Internet-facing ALB, target group (port 9000), HTTP listener on 80 |
-| **EC2** | `SonarQube/templates/ec2.yaml` | Ubuntu instance, Docker, SonarQube container, registers instance with the target group |
-| **Root stack** | `SonarQube/stacks/dev-sonar-setup.yaml` | Security groups (ALB / EC2 / RDS) and three nested stacks |
+| **EC2 (SonarQube)** | `SonarQube/templates/ec2.yaml` | **t3.medium**, **50 GiB gp3** root, Ubuntu, Docker, SonarQube on **port 9000** |
+| **ALB + CloudFront** | `SonarQube/templates/alb-cloudfront.yaml` | Internal ALB :80 to EC2:9000; CloudFront VPC origin; **HTTPS** viewers |
+| **EC2 (GitHub runners)** | `SonarQube/templates/github-runner-ec2.yaml` | Optional Auto Scaling Group (**20 GiB gp3**), GitHub Actions runner |
+| **Root stack** | `SonarQube/stacks/dev-sonar-setup.yaml` | Security groups, optional **Instance Connect Endpoint**, nested stacks |
 
-The SonarQube **compute OS is Ubuntu Server 22.04 LTS (Jammy)** (x86_64, HVM, EBS gp3). The default AMI comes from the public SSM parameter **`/aws/service/canonical/ubuntu/server/jammy/stable/current/amd64/hvm/ebs-gp3/ami-id`**. User data installs `docker.io`, `jq`, and `awscli`, then runs the official `sonarqube:lts-community` image against RDS.
+The SonarQube **compute OS is Ubuntu Server 22.04 LTS (Jammy)**. User data installs `docker.io`, `jq`, and `awscli`, then runs **`sonarqube:lts-community`** against RDS.
+
+### How to connect
+
+| Path | Use case |
+|------|-----------|
+| **CloudFront** | Browser or CI from the public internet: stack outputs **`CloudFrontUrl`** / **`CloudFrontDomainName`** (**HTTPS**). |
+| **VPC** | From another instance, VPN, or TGW: **`SonarQubeUrl`** (`http://<private-ip>:9000`). |
+| **SSM port forwarding** | From your laptop (no VPN): `aws ssm start-session --target <Ec2InstanceId> --document-name AWS-StartPortForwardingSession --parameters '{"portNumber":["9000"],"localPortNumber":["9000"]}'` then **`http://localhost:9000`**. |
+| **EC2 Instance Connect Endpoint** | When **`EnableInstanceConnectEndpoint`** is **`true`**, use the console **Connect** flow or **`aws ec2-instance-connect open-tunnel`** for **SSH** (SonarQube UI remains on **9000**). |
+
+Set **`SonarQubeIngressCidr`** (and **`InstanceConnectClientCidr`**) to your **VPC CIDR** (e.g. **`10.5.0.0/22`**) or a tighter range.
+
+After first login, set **Administration - General - Server base URL** in SonarQube to your **`CloudFrontUrl`** so redirects and links match the hostname clients use.
+
+### Optional self-hosted GitHub Actions runners
+
+When **`EnableGitHubRunners`** is **`true`**, the stack deploys **`github-runner-ec2.yaml`**. Supply a registration token (**`env/github-runner.env`**) as before.
 
 ## Prerequisites
 
-- An **existing VPC** with:
-  - At least **two** private subnets in **different AZs** for RDS and (typically) for the app instance.
-  - **Public** (or ALB-facing) subnets in **two+ AZs** for the load balancer.
-  - If the SonarQube instance has **no public IP**, a **NAT gateway** (or equivalent) so the instance can pull Docker images, reach Secrets Manager, and reach RDS endpoints.
-- **AWS CLI** configured for your account and region.
-- An **S3 bucket** for `aws cloudformation package` (nested stacks must be uploaded to S3).
-- **`jq`** on your machine if you use helper scripts that process JSON (optional for raw CLI usage).
+- **VPC** with at least **two** private subnets in **different AZs** (RDS subnet group and internal ALB).
+- **NAT** (or egress path) if SonarQube EC2 is private and must pull Docker images and call Secrets Manager.
+- **AWS CLI** and an **S3 bucket** for **`aws cloudformation package`**.
 
 ## Configure parameters
 
-1. Copy **`.env.example`** to **`.env`** and set at least `AWS_REGION` and `STACK_NAME` (for example `dev-sonar-setup`).
-2. Edit **`parameters/dev.json`** (or **`parameters/prod.json`**) and replace placeholder subnet and VPC IDs with values from **your** VPC.
+1. Copy **`.env.example`** to **`.env`** (`AWS_REGION`, `STACK_NAME`, `CFN_TEMPLATE_BUCKET`).
+2. Edit **`parameters/dev.json`**. Key parameters:
+   - **`EnableCloudFront`** — **`true`** (default) for **`CloudFrontUrl`**; **`false`** to skip ALB/CloudFront.
+   - **`CloudFrontVpcOriginPrefixListId`** — managed prefix list **`com.amazonaws.global.cloudfront.origin-facing`** in your region (default **`pl-3b927c52`** is correct for **us-east-1**; override elsewhere).
+   - **`SonarQubeIngressCidr`** — who may call SonarQube on **9000** (often VPC CIDR).
+   - **`EnableInstanceConnectEndpoint`** — **`true`** / **`false`**.
+   - **`InstanceConnectClientCidr`** — who may use the endpoint on **443** (often same as VPC CIDR).
 
-Optional: set **`SshIngressCidr`** to your IP range if you want SSH to the instance; leave **`""`** to disable the rule.
+Discover VPC/subnets:
 
-To override the Ubuntu AMI, add **`LatestAmiId`** to your parameters file with another **SSM parameter path** or a specific AMI ID (must match the parameter type your template expects—SSM resolution is used by default in the templates).
+```bash
+export AWS_REGION=us-east-1
+aws ec2 describe-vpcs --region "$AWS_REGION" \
+  --query 'Vpcs[*].{VpcId:VpcId,Name:Tags[?Key==`Name`]|[0].Value,Cidr:CidrBlock}' --output table
+aws ec2 describe-subnets --region "$AWS_REGION" \
+  --filters "Name=vpc-id,Values=vpc-0319bb1c6528dd476" \
+  --query 'Subnets[*].{SubnetId:SubnetId,AZ:AvailabilityZone,Name:Tags[?Key==`Name`]|[0].Value}' --output table
+```
+
+Resolve the CloudFront prefix list ID if not in **us-east-1**:
+
+```bash
+aws ec2 describe-managed-prefix-lists --region "$AWS_REGION" \
+  --filters "Name=prefix-list-name,Values=com.amazonaws.global.cloudfront.origin-facing" \
+  --query 'PrefixLists[0].PrefixListId' --output text
+```
+
+Optional **`SshIngressCidr`** for direct SSH to the SonarQube instance (in addition to Instance Connect when enabled).
 
 ## Deploy (package + deploy)
-
-Nested stacks require **`aws cloudformation package`** so child templates are uploaded to S3.
-
-**Script (recommended):** set **`CFN_TEMPLATE_BUCKET`**, **`AWS_REGION`**, **`STACK_NAME`**, and **`ENV_FILE_PARAMETERS`** in **`.env`**, then run:
 
 ```bash
 ./scripts/deploy.sh
 ```
 
-**Manual equivalent:**
+**Manual:** `aws cloudformation package` on **`SonarQube/stacks/dev-sonar-setup.yaml`**, then **`deploy`** with **`file://parameters/dev.json`**.
 
-```bash
-export AWS_REGION=us-east-1
-export CFN_TEMPLATE_BUCKET=your-cfn-artifacts-bucket
-
-aws cloudformation package \
-  --template-file SonarQube/stacks/dev-sonar-setup.yaml \
-  --s3-bucket "$CFN_TEMPLATE_BUCKET" \
-  --output-template-file SonarQube/stacks/packaged-dev-sonar-setup.yaml
-
-aws cloudformation deploy \
-  --region "$AWS_REGION" \
-  --stack-name dev-sonar-setup \
-  --template-file SonarQube/stacks/packaged-dev-sonar-setup.yaml \
-  --capabilities CAPABILITY_IAM \
-  --parameter-overrides file://parameters/dev.json
-```
-
-After the stack completes, open **`SonarQubeUrl`** from the stack outputs (HTTP on the ALB). Complete the SonarQube first-time admin setup and change the default password.
+After deploy, use outputs **`CloudFrontUrl`** (when CloudFront is enabled), **`SonarQubeUrl`**, **`SonarQubePrivateIp`**, **`Ec2InstanceId`**, and optionally **`InstanceConnectEndpointId`**.
 
 ## Delete the stack
 
@@ -69,55 +84,45 @@ After the stack completes, open **`SonarQubeUrl`** from the stack outputs (HTTP 
 ./scripts/delete-stack.sh
 ```
 
-Confirm by typing **`yes`**. Wait for completion if needed:
-
-```bash
-aws cloudformation wait stack-delete-complete --stack-name "$STACK_NAME" --region "$AWS_REGION"
-```
-
 ## GitHub Actions and Sonar scanner
 
-- Copy **`examples/github-actions/sonarqube.yml`** to **`.github/workflows/sonarqube.yml`** (sample is outside `.github/` so pushes work without the GitHub **`workflow`** OAuth scope; after copying, enable Actions in the repo UI).
-- Add repository secrets: **`SONAR_TOKEN`**, **`SONAR_HOST_URL`** (use your **`SonarQubeUrl`** output, e.g. `http://your-alb-dns`, unless you terminate TLS elsewhere).
-- To push workflow files with the GitHub CLI, refresh scopes: **`gh auth refresh -s workflow`**.
-- **`SonarQube/templates/github-oidc.yaml`** is an optional template for **OIDC**-based AWS access from GitHub Actions (narrow the IAM policy before production).
+- **`SONAR_HOST_URL`** must be reachable from the runner. With **`EnableCloudFront`** **`true`**, use **`CloudFrontUrl`** for **`ubuntu-latest`** or any public runner. For runners **in the same VPC**, **`SonarQubeUrl`** is enough.
+- Copy **`examples/github-actions/sonarqube.yml`** to **`.github/workflows/`** when ready.
 
 ## GitHub OIDC (optional)
 
-Deploy **`SonarQube/templates/github-oidc.yaml`** as its own stack (parameters: org, repo, environment, optional existing OIDC provider ARN). Use the output role ARN as **`AWS_ROLE_ARN`** in Actions if you automate **`package` / `deploy`**.
+Deploy **`SonarQube/templates/github-oidc.yaml`** as a separate stack for CI IAM.
 
 ## Troubleshooting
 
 | Symptom | Things to check |
 |--------|-------------------|
-| Instance does not pull Docker image | Private subnet route to **NAT**; security group egress; instance role allows **Secrets Manager** read. |
-| SonarQube never becomes healthy on the ALB | Container listening on **9000**; target group port **9000**; EC2 security group allows **9000 from the ALB security group**. |
-| RDS connection errors from user data | RDS security group allows **5432 from the EC2 security group**; wait loop may need more time on first boot (large AMI / slow RDS). |
-| `package` fails | **S3 bucket** in the same region; IAM permissions for `s3:PutObject` on the prefix used by `package`. |
-| Ubuntu SSM AMI not found | Set **`LatestAmiId`** to another Canonical path (see [Ubuntu on AWS – find images](https://documentation.ubuntu.com/aws/en/latest/aws-how-to/instances/find-ubuntu-images/)) or a specific **Jammy 22.04** AMI ID for your region. |
+| CloudFront 502/503 | SonarQube still starting; ALB target health; EC2 allows **9000** from **`AlbSecurityGroup`**; prefix list ID matches **region**. |
+| Cannot open SonarQube on private IP | Client IP must fall under **`SonarQubeIngressCidr`**. |
+| Docker pull fails | **NAT** / egress for private subnets; **security group egress** all. |
+| RDS connection errors | RDS SG allows **5432** from the SonarQube EC2 SG. |
+| Instance Connect / SSH fails | **`InstanceConnectClientCidr`** includes your source; EC2 SG allows **22** from the endpoint SG (when EIC is enabled). |
+| `package` fails | **S3 bucket** in region; **`s3:PutObject`** on the prefix. |
 
 ## Layout
 
 ```
 SonarQube/
   stacks/
-    dev-sonar-setup.yaml      # Root nested stack
+    dev-sonar-setup.yaml
   templates/
-    rds.yaml                  # PostgreSQL + secret
-    ec2.yaml                  # Ubuntu + Docker + SonarQube + target attachment
-    sonarqube.yaml            # ALB + target group + listener
-    github-oidc.yaml          # Optional CI IAM role
-examples/
-  github-actions/
-    sonarqube.yml             # Copy to .github/workflows/ to enable CI scan
-parameters/
-  dev.json
-  prod.json
-scripts/
-  deploy.sh
-  delete-stack.sh
+    rds.yaml
+    ec2.yaml
+    alb-cloudfront.yaml
+    github-runner-ec2.yaml
+    github-oidc.yaml
+examples/github-actions/sonarqube.yml
+env/github-runner.env.example
+parameters/dev.json
+scripts/deploy.sh
+scripts/delete-stack.sh
 ```
 
 ## License
 
-Use and modify according to your organization’s policies. SonarQube and Ubuntu trademarks belong to their respective owners.
+Add your license terms here if you publish this repository.

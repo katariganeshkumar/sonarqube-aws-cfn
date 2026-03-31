@@ -1,12 +1,7 @@
 AWSTemplateFormatVersion: '2010-09-09'
-Description: IAM OIDC for GitHub Actions (example deploy role); tighten the inline policy for least privilege.
+Description: IAM OIDC for GitHub Actions (dev example deploy role); tighten the inline policy for least privilege.
 
 Parameters:
-  Environment:
-    Type: String
-    AllowedValues: [dev, staging, prod]
-    Description: Environment label (naming only).
-
   GitHubOrg:
     Type: String
     Description: GitHub organization or username (repo owner).
@@ -54,7 +49,7 @@ Resources:
               StringLike:
                 token.actions.githubusercontent.com:sub: !Sub 'repo:${GitHubOrg}/${GitHubRepo}:*'
       Policies:
-        - PolicyName: !Sub 'CfnAndCompute-${Environment}'
+        - PolicyName: CfnAndCompute-dev
           PolicyDocument:
             Version: '2012-10-17'
             Statement:

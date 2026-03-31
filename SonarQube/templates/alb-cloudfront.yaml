@@ -1,0 +1,120 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Internal ALB -> SonarQube EC2 + CloudFront distribution (VPC origin, HTTPS viewers).
+
+Parameters:
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+
+  AppSubnetIds:
+    Type: CommaDelimitedList
+    Description: At least two subnets in different AZs for the internal ALB.
+
+  SonarQubeInstanceId:
+    Type: AWS::EC2::Instance::Id
+
+  AlbSecurityGroupId:
+    Type: AWS::EC2::SecurityGroup::Id
+
+Resources:
+  SonarQubeTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Port: 9000
+      Protocol: HTTP
+      VpcId: !Ref VpcId
+      TargetType: instance
+      HealthCheckEnabled: true
+      HealthCheckPath: /api/system/status
+      HealthCheckProtocol: HTTP
+      HealthCheckPort: traffic-port
+      Matcher:
+        HttpCode: '200'
+      Targets:
+        - Id: !Ref SonarQubeInstanceId
+          Port: 9000
+
+  SonarQubeAlb:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Type: application
+      Scheme: internal
+      IpAddressType: ipv4
+      Subnets: !Ref AppSubnetIds
+      SecurityGroups:
+        - !Ref AlbSecurityGroupId
+      LoadBalancerAttributes:
+        - Key: idle_timeout.timeout_seconds
+          Value: '120'
+
+  SonarQubeHttpListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref SonarQubeTargetGroup
+      LoadBalancerArn: !Ref SonarQubeAlb
+      Port: 80
+      Protocol: HTTP
+
+  SonarQubeVpcOrigin:
+    Type: AWS::CloudFront::VpcOrigin
+    Properties:
+      VpcOriginEndpointConfig:
+        Arn: !Ref SonarQubeAlb
+        HTTPPort: 80
+        Name: !Sub 'sonarqube-vpc-origin-${AWS::StackName}'
+        OriginProtocolPolicy: http-only
+
+  SonarQubeDistribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: SonarQube dev (internal ALB via VPC origin)
+        HttpVersion: http2and3
+        Origins:
+          - Id: sonarqube-internal-alb
+            DomainName: !GetAtt SonarQubeAlb.DNSName
+            VpcOriginConfig:
+              VpcOriginId: !Ref SonarQubeVpcOrigin
+              OriginReadTimeout: 120
+              OriginKeepaliveTimeout: 60
+        DefaultCacheBehavior:
+          TargetOriginId: sonarqube-internal-alb
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods:
+            - GET
+            - HEAD
+            - OPTIONS
+            - PUT
+            - POST
+            - PATCH
+            - DELETE
+          CachedMethods:
+            - GET
+            - HEAD
+          Compress: true
+          CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
+          OriginRequestPolicyId: 216adef6-5c7f-47e4-b989-5492eafa07d3
+        PriceClass: PriceClass_100
+        ViewerCertificate:
+          CloudFrontDefaultCertificate: true
+
+Outputs:
+  LoadBalancerArn:
+    Value: !Ref SonarQubeAlb
+
+  LoadBalancerDnsName:
+    Value: !GetAtt SonarQubeAlb.DNSName
+
+  CloudFrontDistributionId:
+    Value: !Ref SonarQubeDistribution
+
+  CloudFrontDomainName:
+    Value: !GetAtt SonarQubeDistribution.DomainName
+
+  CloudFrontUrl:
+    Description: HTTPS URL for SonarQube (set this as Server base URL in SonarQube admin).
+    Value: !Sub
+      - 'https://${Domain}'
+      - Domain: !GetAtt SonarQubeDistribution.DomainName

@@ -1,11 +1,7 @@
 AWSTemplateFormatVersion: '2010-09-09'
-Description: SonarQube EC2 on Ubuntu — IAM, launch template (Docker + SonarQube), instance, ALB target registration.
+Description: SonarQube EC2 (dev) on Ubuntu — IAM, launch template (Docker + SonarQube), instance (no load balancer).
 
 Parameters:
-  Environment:
-    Type: String
-    AllowedValues: [dev, staging, prod]
-
   AppSubnetIds:
     Type: CommaDelimitedList
     Description: Subnets for the SonarQube instance (typically private).
@@ -14,9 +10,8 @@ Parameters:
     Type: AWS::EC2::SecurityGroup::Id
 
   LatestAmiId:
-    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
-    Default: /aws/service/canonical/ubuntu/server/jammy/stable/current/amd64/hvm/ebs-gp3/ami-id
-    Description: Ubuntu Server 22.04 LTS (Jammy) x86_64 HVM EBS gp3 via public SSM; override if needed for your region.
+    Type: AWS::EC2::Image::Id
+    Description: Ubuntu 22.04 Jammy amd64 server AMI ID in this region.
 
   RdsAddress:
     Type: String
@@ -30,18 +25,10 @@ Parameters:
     Type: String
     Default: sonarqube
 
-  TargetGroupArn:
-    Type: String
-    Description: Target group ARN from the SonarQube (ALB) nested stack.
-
 Mappings:
-  EnvSizing:
-    dev:
-      Ec2Type: t3.medium
-    staging:
-      Ec2Type: t3.large
-    prod:
-      Ec2Type: t3.xlarge
+  AmiDevice:
+    ubuntu:
+      Root: /dev/sda1
 
 Resources:
   Ec2InstanceRole:
@@ -75,14 +62,21 @@ Resources:
   SonarQubeLaunchTemplate:
     Type: AWS::EC2::LaunchTemplate
     Properties:
-      LaunchTemplateName: !Sub 'sonarqube-${Environment}-lt'
+      LaunchTemplateName: sonarqube-dev-lt
       LaunchTemplateData:
         ImageId: !Ref LatestAmiId
-        InstanceType: !FindInMap [EnvSizing, !Ref Environment, Ec2Type]
+        InstanceType: t3.medium
         IamInstanceProfile:
           Arn: !GetAtt Ec2InstanceProfile.Arn
         SecurityGroupIds:
           - !Ref Ec2SecurityGroupId
+        BlockDeviceMappings:
+          - DeviceName: !FindInMap [AmiDevice, ubuntu, Root]
+            Ebs:
+              VolumeSize: 50
+              VolumeType: gp3
+              DeleteOnTermination: true
+              Encrypted: true
         UserData:
           Fn::Base64:
             Fn::Sub:
@@ -123,18 +117,9 @@ Resources:
         Version: !GetAtt SonarQubeLaunchTemplate.LatestVersionNumber
       SubnetId: !Select [0, !Ref AppSubnetIds]
 
-  AlbTargetAttachment:
-    Type: AWS::ElasticLoadBalancingV2::TargetGroupAttachment
-    Metadata:
-      cfn-lint:
-        config:
-          ignore_checks:
-            - E3006
-    Properties:
-      TargetGroupArn: !Ref TargetGroupArn
-      TargetId: !Ref SonarQubeInstance
-      Port: 9000
-
 Outputs:
   InstanceId:
     Value: !Ref SonarQubeInstance
+
+  PrivateIp:
+    Value: !GetAtt SonarQubeInstance.PrivateIp

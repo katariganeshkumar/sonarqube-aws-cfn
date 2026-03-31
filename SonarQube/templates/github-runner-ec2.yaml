@@ -1,0 +1,146 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Ubuntu EC2 Auto Scaling Group (dev) with GitHub Actions self-hosted runner installed (20GB gp3 root).
+
+Parameters:
+  RunnerSubnetIds:
+    Type: CommaDelimitedList
+    Description: Subnets for runners (private recommended; need outbound HTTPS to GitHub).
+
+  RunnerSecurityGroupId:
+    Type: AWS::EC2::SecurityGroup::Id
+
+  LatestAmiId:
+    Type: AWS::EC2::Image::Id
+    Description: Ubuntu 22.04 Jammy amd64 (same as SonarQube instance).
+
+  RunnerInstanceCount:
+    Type: Number
+    Default: 2
+    MinValue: 1
+    MaxValue: 20
+    Description: Number of self-hosted runner instances.
+
+  RunnerInstanceType:
+    Type: String
+    Default: t3.small
+    Description: Instance type for each runner (e.g. t3.small, t3.medium).
+
+  GitHubRepositoryUrl:
+    Type: String
+    Description: 'Repository URL, e.g. https://github.com/org/repo'
+
+  GitHubRunnerRegistrationToken:
+    Type: String
+    NoEcho: true
+    Description: One-time registration token from GitHub (Settings - Actions - Runners - New self-hosted runner).
+
+  RunnerLabels:
+    Type: String
+    Default: self-hosted,linux,x64
+    Description: Comma-separated labels for the runner.
+
+  RunnerNamePrefix:
+    Type: String
+    Default: aws-runner
+    Description: Runner name prefix; instance ID is appended for uniqueness.
+
+  RunnerVersion:
+    Type: String
+    Default: '2.321.0'
+    Description: actions/runner release version (see https://github.com/actions/runner/releases).
+
+Mappings:
+  # Canonical Jammy cloud images use this root device name in most regions.
+  AmiDevice:
+    ubuntu:
+      Root: /dev/sda1
+
+Resources:
+  RunnerInstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+
+  RunnerInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles:
+        - !Ref RunnerInstanceRole
+
+  RunnerLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateName: gh-runner-dev-lt
+      LaunchTemplateData:
+        ImageId: !Ref LatestAmiId
+        InstanceType: !Ref RunnerInstanceType
+        IamInstanceProfile:
+          Arn: !GetAtt RunnerInstanceProfile.Arn
+        SecurityGroupIds:
+          - !Ref RunnerSecurityGroupId
+        BlockDeviceMappings:
+          - DeviceName: !FindInMap [AmiDevice, ubuntu, Root]
+            Ebs:
+              VolumeSize: 20
+              VolumeType: gp3
+              DeleteOnTermination: true
+              Encrypted: true
+        UserData:
+          Fn::Base64:
+            Fn::Sub:
+              - |
+                #!/bin/bash
+                set -euo pipefail
+                export DEBIAN_FRONTEND=noninteractive
+                apt-get update -qq
+                apt-get install -y curl tar jq ca-certificates libicu70
+                IID=$(curl -sSf http://169.254.169.254/latest/meta-data/instance-id)
+                RUNNER_NAME="${RUNNER_NAME_PREFIX}-${!IID}"
+                mkdir -p /home/ubuntu/actions-runner
+                chown ubuntu:ubuntu /home/ubuntu/actions-runner
+                RUNNER_TGZ="actions-runner-linux-x64-${RUNNER_VER}.tar.gz"
+                curl -fsSL -o "/tmp/${!RUNNER_TGZ}" "https://github.com/actions/runner/releases/download/v${RUNNER_VER}/${!RUNNER_TGZ}"
+                tar xzf "/tmp/${!RUNNER_TGZ}" -C /home/ubuntu/actions-runner
+                chown -R ubuntu:ubuntu /home/ubuntu/actions-runner
+                sudo -u ubuntu bash -c "cd /home/ubuntu/actions-runner && ./config.sh --url \"${REPO_URL}\" --token \"${RUNNER_TOKEN}\" --labels \"${RUNNER_LABELS}\" --unattended --replace --name \"${!RUNNER_NAME}\""
+                cd /home/ubuntu/actions-runner
+                ./svc.sh install ubuntu
+                ./svc.sh start
+                rm -f "/tmp/${!RUNNER_TGZ}"
+              - REPO_URL: !Ref GitHubRepositoryUrl
+                RUNNER_TOKEN: !Ref GitHubRunnerRegistrationToken
+                RUNNER_LABELS: !Ref RunnerLabels
+                RUNNER_NAME_PREFIX: !Ref RunnerNamePrefix
+                RUNNER_VER: !Ref RunnerVersion
+
+  RunnerAsg:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    Properties:
+      AutoScalingGroupName: gh-runner-dev-asg
+      VPCZoneIdentifier: !Ref RunnerSubnetIds
+      LaunchTemplate:
+        LaunchTemplateId: !Ref RunnerLaunchTemplate
+        Version: !GetAtt RunnerLaunchTemplate.LatestVersionNumber
+      MinSize: !Ref RunnerInstanceCount
+      MaxSize: !Ref RunnerInstanceCount
+      DesiredCapacity: !Ref RunnerInstanceCount
+      HealthCheckType: EC2
+      Tags:
+        - Key: Name
+          Value: gh-runner-dev
+          PropagateAtLaunch: true
+
+Outputs:
+  AutoScalingGroupName:
+    Value: !Ref RunnerAsg
+
+  RunnerLaunchTemplateId:
+    Value: !Ref RunnerLaunchTemplate

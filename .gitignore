@@ -1,4 +1,5 @@
 .env
+env/github-runner.env
 *.pem
 .DS_Store
 SonarQube/stacks/packaged-*.yaml

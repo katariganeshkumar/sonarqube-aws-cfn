@@ -1,20 +1,10 @@
 AWSTemplateFormatVersion: '2010-09-09'
-Description: Dev SonarQube platform — nested stacks for RDS, ALB (SonarQube), and EC2. Security groups live in this root stack. Package with aws cloudformation package before deploy.
+Description: Dev SonarQube - RDS + EC2 + optional internal ALB and CloudFront (HTTPS *.cloudfront.net). Private IP still works when CloudFront is enabled.
 
 Parameters:
-  Environment:
-    Type: String
-    Default: dev
-    AllowedValues: [dev, staging, prod]
-    Description: Must match dev for this template name; change Default/AllowedValues for prod-sibling stacks.
-
   VpcId:
     Type: AWS::EC2::VPC::Id
     Description: Existing VPC ID.
-
-  AlbSubnetIds:
-    Type: List<AWS::EC2::Subnet::Id>
-    Description: Public or ALB-facing subnets in at least two AZs.
 
   DatabaseSubnetIds:
     Type: List<AWS::EC2::Subnet::Id>
@@ -22,63 +12,154 @@ Parameters:
 
   AppSubnetIds:
     Type: List<AWS::EC2::Subnet::Id>
-    Description: Subnets for SonarQube EC2 (typically private; needs NAT for pulls if no public IP).
+    Description: Subnets for SonarQube EC2 (typically private; needs NAT for Docker pulls if no public IP).
 
-  AllowedHttpCidr:
+  SonarQubeIngressCidr:
     Type: String
-    Default: 0.0.0.0/0
-    Description: CIDR allowed to reach the ALB on port 80.
+    Default: 10.5.0.0/22
+    Description: CIDR allowed to reach SonarQube on TCP 9000 (use your VPC CIDR or a tighter range).
+
+  EnableCloudFront:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: When true, deploys internal ALB + CloudFront VPC origin; viewers use https://<distribution>.cloudfront.net.
+
+  CloudFrontVpcOriginPrefixListId:
+    Type: String
+    Default: pl-3b927c52
+    Description: Regional managed prefix list com.amazonaws.global.cloudfront.origin-facing (aws ec2 describe-managed-prefix-lists --filters Name=prefix-list-name,Values=com.amazonaws.global.cloudfront.origin-facing).
+
+  EnableInstanceConnectEndpoint:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: Create an EC2 Instance Connect Endpoint in the first app subnet for SSH without a bastion (console/API connect-open-tunnel).
+
+  InstanceConnectClientCidr:
+    Type: String
+    Default: 10.5.0.0/22
+    Description: CIDR allowed to reach the Instance Connect Endpoint on 443 (your VPC or office VPN range).
 
   SshIngressCidr:
     Type: String
     Default: ''
     AllowedPattern: '^$|^(([0-9]{1,3}\.){3}[0-9]{1,3}/[0-9]{1,2})$'
-    Description: Optional CIDR for SSH (22) to EC2; leave empty to disable.
+    Description: Optional extra CIDR for SSH (22) directly to the SonarQube instance; leave empty to disable.
 
   DbName:
     Type: String
     Default: sonarqube
 
   LatestAmiId:
-    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
-    Default: /aws/service/canonical/ubuntu/server/jammy/stable/current/amd64/hvm/ebs-gp3/ami-id
-    Description: Ubuntu 22.04 LTS (Jammy) x86_64; passed to the EC2 nested stack.
+    Type: AWS::EC2::Image::Id
+    Default: ami-00de3875b03809ec5
+    Description: Ubuntu 22.04 Jammy amd64 in this region (update via describe-images if SSM public params are blocked).
 
   PostgresEngineVersion:
     Type: String
     Default: '16.3'
 
+  EnableGitHubRunners:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: When true, deploys nested stack with self-hosted GitHub Actions runners (needs registration token).
+
+  RunnerSubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: Subnets for GitHub runner instances (often same as AppSubnetIds; need outbound HTTPS).
+
+  GitHubRepositoryUrl:
+    Type: String
+    Default: https://github.com/example/example
+    Description: Target repo for self-hosted runners (Settings - Actions - Runners).
+
+  GitHubRunnerRegistrationToken:
+    Type: String
+    NoEcho: true
+    Default: ''
+    Description: One-time token from GitHub (required when EnableGitHubRunners is true).
+
+  GitHubRunnerInstanceCount:
+    Type: Number
+    Default: 2
+    MinValue: 1
+    MaxValue: 20
+
+  GitHubRunnerInstanceType:
+    Type: String
+    Default: t3.small
+    Description: Instance type for each GitHub runner.
+
+  GitHubRunnerLabels:
+    Type: String
+    Default: self-hosted,linux,x64
+
+  GitHubRunnerNamePrefix:
+    Type: String
+    Default: aws-runner
+
+  GitHubRunnerVersion:
+    Type: String
+    Default: '2.321.0'
+    Description: actions/runner release (filename version, e.g. 2.321.0).
+
 Conditions:
+  EnableCf: !Equals [!Ref EnableCloudFront, 'true']
   SshEnabled: !Not [!Equals [!Ref SshIngressCidr, '']]
+  HasRunners: !Equals [!Ref EnableGitHubRunners, 'true']
+  HasRunnersAndSsh: !And
+    - !Condition HasRunners
+    - !Condition SshEnabled
+  CreateEic: !Equals [!Ref EnableInstanceConnectEndpoint, 'true']
+
+Rules:
+  RunnersRequireTokenWhenEnabled:
+    RuleCondition: !Equals [!Ref EnableGitHubRunners, 'true']
+    Assertions:
+      - Assert: !Not [!Equals [!Ref GitHubRunnerRegistrationToken, '']]
+        AssertDescription: When EnableGitHubRunners is true, set GitHubRunnerRegistrationToken (see env/github-runner.env.example).
 
 Resources:
-  AlbSecurityGroup:
-    Type: AWS::EC2::SecurityGroup
-    Properties:
-      GroupDescription: !Sub 'ALB SonarQube ${Environment}'
-      VpcId: !Ref VpcId
-      SecurityGroupIngress:
-        - IpProtocol: tcp
-          FromPort: 80
-          ToPort: 80
-          CidrIp: !Ref AllowedHttpCidr
-      SecurityGroupEgress:
-        - IpProtocol: -1
-          CidrIp: 0.0.0.0/0
-
   Ec2SecurityGroup:
     Type: AWS::EC2::SecurityGroup
     Properties:
-      GroupDescription: !Sub 'SonarQube EC2 ${Environment}'
+      GroupDescription: SonarQube EC2 dev
       VpcId: !Ref VpcId
       SecurityGroupIngress:
         - IpProtocol: tcp
           FromPort: 9000
           ToPort: 9000
-          SourceSecurityGroupId: !Ref AlbSecurityGroup
+          CidrIp: !Ref SonarQubeIngressCidr
       SecurityGroupEgress:
         - IpProtocol: -1
           CidrIp: 0.0.0.0/0
+
+  AlbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Condition: EnableCf
+    Properties:
+      GroupDescription: Internal ALB for SonarQube - HTTP from CloudFront VPC origin only
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          SourcePrefixListId: !Ref CloudFrontVpcOriginPrefixListId
+      SecurityGroupEgress:
+        - IpProtocol: -1
+          CidrIp: 0.0.0.0/0
+
+  Ec2IngressFromAlb:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: EnableCf
+    Properties:
+      GroupId: !Ref Ec2SecurityGroup
+      IpProtocol: tcp
+      FromPort: 9000
+      ToPort: 9000
+      SourceSecurityGroupId: !Ref AlbSecurityGroup
 
   Ec2SshIngress:
     Type: AWS::EC2::SecurityGroupIngress
@@ -90,10 +171,43 @@ Resources:
       ToPort: 22
       CidrIp: !Ref SshIngressCidr
 
+  InstanceConnectEndpointSg:
+    Type: AWS::EC2::SecurityGroup
+    Condition: CreateEic
+    Properties:
+      GroupDescription: EC2 Instance Connect Endpoint dev
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: !Ref InstanceConnectClientCidr
+      SecurityGroupEgress:
+        - IpProtocol: -1
+          CidrIp: 0.0.0.0/0
+
+  Ec2SshFromInstanceConnectEndpoint:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: CreateEic
+    Properties:
+      GroupId: !Ref Ec2SecurityGroup
+      IpProtocol: tcp
+      FromPort: 22
+      ToPort: 22
+      SourceSecurityGroupId: !Ref InstanceConnectEndpointSg
+
+  InstanceConnectEndpoint:
+    Type: AWS::EC2::InstanceConnectEndpoint
+    Condition: CreateEic
+    Properties:
+      SubnetId: !Select [0, !Ref AppSubnetIds]
+      SecurityGroupIds:
+        - !Ref InstanceConnectEndpointSg
+
   RdsSecurityGroup:
     Type: AWS::EC2::SecurityGroup
     Properties:
-      GroupDescription: !Sub 'SonarQube RDS ${Environment}'
+      GroupDescription: SonarQube RDS dev
       VpcId: !Ref VpcId
       SecurityGroupIngress:
         - IpProtocol: tcp
@@ -104,22 +218,31 @@ Resources:
         - IpProtocol: -1
           CidrIp: 0.0.0.0/0
 
-  SonarQubeNested:
-    Type: AWS::CloudFormation::Stack
+  RunnerSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Condition: HasRunners
     Properties:
-      TemplateURL: ../templates/sonarqube.yaml
-      Parameters:
-        Environment: !Ref Environment
-        VpcId: !Ref VpcId
-        AlbSubnetIds: !Join [',', !Ref AlbSubnetIds]
-        AlbSecurityGroupId: !Ref AlbSecurityGroup
+      GroupDescription: GitHub runner dev
+      VpcId: !Ref VpcId
+      SecurityGroupEgress:
+        - IpProtocol: -1
+          CidrIp: 0.0.0.0/0
+
+  RunnerSshIngress:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: HasRunnersAndSsh
+    Properties:
+      GroupId: !Ref RunnerSecurityGroup
+      IpProtocol: tcp
+      FromPort: 22
+      ToPort: 22
+      CidrIp: !Ref SshIngressCidr
 
   RdsNested:
     Type: AWS::CloudFormation::Stack
     Properties:
       TemplateURL: ../templates/rds.yaml
       Parameters:
-        Environment: !Ref Environment
         DatabaseSubnetIds: !Join [',', !Ref DatabaseSubnetIds]
         DbName: !Ref DbName
         PostgresEngineVersion: !Ref PostgresEngineVersion
@@ -130,24 +253,70 @@ Resources:
     Properties:
       TemplateURL: ../templates/ec2.yaml
       Parameters:
-        Environment: !Ref Environment
         AppSubnetIds: !Join [',', !Ref AppSubnetIds]
         Ec2SecurityGroupId: !Ref Ec2SecurityGroup
         LatestAmiId: !Ref LatestAmiId
         RdsAddress: !GetAtt RdsNested.Outputs.RdsAddress
         DbSecretArn: !GetAtt RdsNested.Outputs.DbSecretArn
         DbName: !Ref DbName
-        TargetGroupArn: !GetAtt SonarQubeNested.Outputs.TargetGroupArn
+
+  AlbCloudFrontNested:
+    Type: AWS::CloudFormation::Stack
+    Condition: EnableCf
+    DependsOn: Ec2IngressFromAlb
+    Properties:
+      TemplateURL: ../templates/alb-cloudfront.yaml
+      Parameters:
+        VpcId: !Ref VpcId
+        AppSubnetIds: !Join [',', !Ref AppSubnetIds]
+        SonarQubeInstanceId: !GetAtt Ec2Nested.Outputs.InstanceId
+        AlbSecurityGroupId: !Ref AlbSecurityGroup
+
+  GithubRunnerNested:
+    Type: AWS::CloudFormation::Stack
+    Condition: HasRunners
+    Properties:
+      TemplateURL: ../templates/github-runner-ec2.yaml
+      Parameters:
+        RunnerSubnetIds: !Join [',', !Ref RunnerSubnetIds]
+        RunnerSecurityGroupId: !Ref RunnerSecurityGroup
+        LatestAmiId: !Ref LatestAmiId
+        RunnerInstanceCount: !Ref GitHubRunnerInstanceCount
+        RunnerInstanceType: !Ref GitHubRunnerInstanceType
+        GitHubRepositoryUrl: !Ref GitHubRepositoryUrl
+        GitHubRunnerRegistrationToken: !Ref GitHubRunnerRegistrationToken
+        RunnerLabels: !Ref GitHubRunnerLabels
+        RunnerNamePrefix: !Ref GitHubRunnerNamePrefix
+        RunnerVersion: !Ref GitHubRunnerVersion
 
 Outputs:
-  SonarQubeUrl:
-    Description: SonarQube UI via ALB (set SONAR_HOST_URL in GitHub to this http URL unless you terminate TLS elsewhere).
-    Value: !Sub
-      - 'http://${AlbDns}'
-      - AlbDns: !GetAtt SonarQubeNested.Outputs.AlbDnsName
+  SonarQubePrivateIp:
+    Description: Open SonarQube from inside the VPC at http://THIS_IP:9000
+    Value: !GetAtt Ec2Nested.Outputs.PrivateIp
 
-  AlbDnsName:
-    Value: !GetAtt SonarQubeNested.Outputs.AlbDnsName
+  SonarQubeUrl:
+    Description: SonarQube over HTTP on the private network. Prefer CloudFrontUrl for external runners when EnableCloudFront is true.
+    Value: !Sub
+      - 'http://${Ip}:9000'
+      - Ip: !GetAtt Ec2Nested.Outputs.PrivateIp
+
+  CloudFrontDomainName:
+    Condition: EnableCf
+    Description: CloudFront distribution hostname (HTTPS).
+    Value: !GetAtt AlbCloudFrontNested.Outputs.CloudFrontDomainName
+
+  CloudFrontUrl:
+    Condition: EnableCf
+    Description: Public HTTPS URL for SonarQube — set as Server base URL in SonarQube Administration - General.
+    Value: !GetAtt AlbCloudFrontNested.Outputs.CloudFrontUrl
+
+  Ec2InstanceId:
+    Value: !GetAtt Ec2Nested.Outputs.InstanceId
+
+  InstanceConnectEndpointId:
+    Condition: CreateEic
+    Description: Use with ec2-instance-connect open-tunnel / console SSH via Instance Connect Endpoint.
+    Value: !Ref InstanceConnectEndpoint
 
   RdsAddress:
     Value: !GetAtt RdsNested.Outputs.RdsAddress
@@ -155,5 +324,7 @@ Outputs:
   DbSecretArn:
     Value: !GetAtt RdsNested.Outputs.DbSecretArn
 
-  Ec2InstanceId:
-    Value: !GetAtt Ec2Nested.Outputs.InstanceId
+  GitHubRunnerAsgName:
+    Condition: HasRunners
+    Description: Auto Scaling group for self-hosted GitHub runners.
+    Value: !GetAtt GithubRunnerNested.Outputs.AutoScalingGroupName

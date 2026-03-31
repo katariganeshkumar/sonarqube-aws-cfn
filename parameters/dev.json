@@ -1,10 +1,21 @@
 [
-  { "ParameterKey": "Environment", "ParameterValue": "dev" },
-  { "ParameterKey": "VpcId", "ParameterValue": "vpc-REPLACE_WITH_YOUR_VPC" },
-  { "ParameterKey": "AlbSubnetIds", "ParameterValue": "subnet-REPLACE_PUBLIC_A,subnet-REPLACE_PUBLIC_B" },
-  { "ParameterKey": "DatabaseSubnetIds", "ParameterValue": "subnet-REPLACE_DB_A,subnet-REPLACE_DB_B" },
-  { "ParameterKey": "AppSubnetIds", "ParameterValue": "subnet-REPLACE_APP_A,subnet-REPLACE_APP_B" },
-  { "ParameterKey": "AllowedHttpCidr", "ParameterValue": "0.0.0.0/0" },
+  { "ParameterKey": "LatestAmiId", "ParameterValue": "ami-00de3875b03809ec5" },
+  { "ParameterKey": "EnableCloudFront", "ParameterValue": "true" },
+  { "ParameterKey": "CloudFrontVpcOriginPrefixListId", "ParameterValue": "pl-3b927c52" },
+  { "ParameterKey": "VpcId", "ParameterValue": "vpc-0319bb1c6528dd476" },
+  { "ParameterKey": "DatabaseSubnetIds", "ParameterValue": "subnet-0481b921cc6a32ccd,subnet-03a79b5dcff917a36" },
+  { "ParameterKey": "AppSubnetIds", "ParameterValue": "subnet-03a79b5dcff917a36,subnet-0481b921cc6a32ccd" },
+  { "ParameterKey": "SonarQubeIngressCidr", "ParameterValue": "10.5.0.0/22" },
+  { "ParameterKey": "EnableInstanceConnectEndpoint", "ParameterValue": "true" },
+  { "ParameterKey": "InstanceConnectClientCidr", "ParameterValue": "10.5.0.0/22" },
   { "ParameterKey": "SshIngressCidr", "ParameterValue": "" },
-  { "ParameterKey": "PostgresEngineVersion", "ParameterValue": "16.3" }
+  { "ParameterKey": "PostgresEngineVersion", "ParameterValue": "16.3" },
+  { "ParameterKey": "EnableGitHubRunners", "ParameterValue": "false" },
+  { "ParameterKey": "RunnerSubnetIds", "ParameterValue": "subnet-03a79b5dcff917a36,subnet-0481b921cc6a32ccd" },
+  { "ParameterKey": "GitHubRepositoryUrl", "ParameterValue": "https://github.com/example/example" },
+  { "ParameterKey": "GitHubRunnerInstanceCount", "ParameterValue": "2" },
+  { "ParameterKey": "GitHubRunnerInstanceType", "ParameterValue": "t3.small" },
+  { "ParameterKey": "GitHubRunnerLabels", "ParameterValue": "self-hosted,linux,x64" },
+  { "ParameterKey": "GitHubRunnerNamePrefix", "ParameterValue": "aws-runner" },
+  { "ParameterKey": "GitHubRunnerVersion", "ParameterValue": "2.321.0" }
 ]
