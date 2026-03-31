@@ -25,15 +25,37 @@ Parameters:
     Type: String
     Default: sonarqube
 
+  ExistingSonarQubeInstanceProfileArn:
+    Type: String
+    Default: ''
+    Description: If set, the stack does not create an IAM role or instance profile; use your own profile ARN (must allow SSM + secretsmanager:GetSecretValue on DbSecretArn).
+
+  SonarQubeIamRoleName:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^[a-zA-Z0-9+=,.@_-]{1,64}$'
+    Description: Optional IAM role name when this stack creates the role (leave empty for AWS-generated).
+
 Mappings:
   AmiDevice:
     ubuntu:
       Root: /dev/sda1
 
+Conditions:
+  CreateSonarIam: !Equals [!Ref ExistingSonarQubeInstanceProfileArn, '']
+  UseNamedSonarRole: !And
+    - !Condition CreateSonarIam
+    - !Not [!Equals [!Ref SonarQubeIamRoleName, '']]
+
 Resources:
   Ec2InstanceRole:
     Type: AWS::IAM::Role
+    Condition: CreateSonarIam
     Properties:
+      RoleName: !If
+        - UseNamedSonarRole
+        - !Ref SonarQubeIamRoleName
+        - !Ref AWS::NoValue
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
         Statement:
@@ -55,6 +77,7 @@ Resources:
 
   Ec2InstanceProfile:
     Type: AWS::IAM::InstanceProfile
+    Condition: CreateSonarIam
     Properties:
       Roles:
         - !Ref Ec2InstanceRole
@@ -67,7 +90,10 @@ Resources:
         ImageId: !Ref LatestAmiId
         InstanceType: t3.medium
         IamInstanceProfile:
-          Arn: !GetAtt Ec2InstanceProfile.Arn
+          Arn: !If
+            - CreateSonarIam
+            - !GetAtt Ec2InstanceProfile.Arn
+            - !Ref ExistingSonarQubeInstanceProfileArn
         SecurityGroupIds:
           - !Ref Ec2SecurityGroupId
         BlockDeviceMappings:
@@ -123,3 +149,15 @@ Outputs:
 
   PrivateIp:
     Value: !GetAtt SonarQubeInstance.PrivateIp
+
+  SonarQubeInstanceProfileArn:
+    Description: Instance profile attached to the SonarQube EC2 instance.
+    Value: !If
+      - CreateSonarIam
+      - !GetAtt Ec2InstanceProfile.Arn
+      - !Ref ExistingSonarQubeInstanceProfileArn
+
+  SonarQubeInstanceRoleArn:
+    Condition: CreateSonarIam
+    Description: IAM role ARN when this stack created the role (empty when using ExistingSonarQubeInstanceProfileArn).
+    Value: !GetAtt Ec2InstanceRole.Arn

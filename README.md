@@ -11,6 +11,7 @@ This repository defines a **dev-only** **SonarQube** deployment on **EC2 (Ubuntu
 | **ALB + CloudFront** | `SonarQube/templates/alb-cloudfront.yaml` | Internal ALB :80 to EC2:9000; CloudFront VPC origin; **HTTPS** viewers |
 | **EC2 (GitHub runners)** | `SonarQube/templates/github-runner-ec2.yaml` | Optional Auto Scaling Group (**20 GiB gp3**), GitHub Actions runner |
 | **Root stack** | `SonarQube/stacks/dev-sonar-setup.yaml` | Security groups, optional **Instance Connect Endpoint**, nested stacks |
+| **IAM (optional)** | `SonarQube/templates/iam-sonarqube-ec2.yaml` | Deploy separately for a **named** SonarQube EC2 role + instance profile |
 
 The SonarQube **compute OS is Ubuntu Server 22.04 LTS (Jammy)**. User data installs `docker.io`, `jq`, and `awscli`, then runs **`sonarqube:lts-community`** against RDS.
 
@@ -37,6 +38,21 @@ When **`EnableGitHubRunners`** is **`true`**, the stack deploys **`github-runner
 - **NAT** (or egress path) if SonarQube EC2 is private and must pull Docker images and call Secrets Manager.
 - **AWS CLI** and an **S3 bucket** for **`aws cloudformation package`**.
 
+## IAM for the SonarQube EC2 instance
+
+By default the nested **`ec2.yaml`** stack creates its own **`AWS::IAM::Role`** and **instance profile**: **`AmazonSSMManagedInstanceCore`** plus **`secretsmanager:GetSecretValue`** on the RDS master secret. Root stack outputs **`SonarQubeInstanceProfileArn`** and **`SonarQubeInstanceRoleArn`** (role output only when the stack created the role).
+
+You can control this in three ways:
+
+1. **Stable role name (still created by CloudFormation)**  
+   Set **`SonarQubeIamRoleName`** on the root stack (and in **`parameters/dev.json`** if you use it). Leave **`ExistingSonarQubeInstanceProfileArn`** empty.
+
+2. **Fully separate IAM stack (your own template, predictable names)**  
+   After you know **`DbSecretArn`** (for example from an **`RdsNested`** deploy or the Secrets Manager console), deploy **`SonarQube/templates/iam-sonarqube-ec2.yaml`** as its own stack. Use outputs **`SonarQubeInstanceProfileArn`** as **`ExistingSonarQubeInstanceProfileArn`** on **`dev-sonar-setup`** so the main stack **does not** create another SonarQube EC2 role.
+
+3. **Bring your own instance profile**  
+   Create the role and instance profile however your organization requires (console, Terraform, separate repo). Attach at least SSM Session Manager access and **`secretsmanager:GetSecretValue`** on the same secret ARN the EC2 user data uses. Set **`ExistingSonarQubeInstanceProfileArn`** to that profile’s ARN.
+
 ## Configure parameters
 
 1. Copy **`.env.example`** to **`.env`** (`AWS_REGION`, `STACK_NAME`, `CFN_TEMPLATE_BUCKET`).
@@ -46,6 +62,8 @@ When **`EnableGitHubRunners`** is **`true`**, the stack deploys **`github-runner
    - **`SonarQubeIngressCidr`** — who may call SonarQube on **9000** (often VPC CIDR).
    - **`EnableInstanceConnectEndpoint`** — **`true`** / **`false`**.
    - **`InstanceConnectClientCidr`** — who may use the endpoint on **443** (often same as VPC CIDR).
+   - **`SonarQubeIamRoleName`** — optional fixed IAM role name when this repo creates the SonarQube EC2 role.
+   - **`ExistingSonarQubeInstanceProfileArn`** — optional; when set, skips creating the SonarQube EC2 IAM role in **`ec2.yaml`** (use with **`iam-sonarqube-ec2.yaml`** or your own profile).
 
 Discover VPC/subnets:
 
@@ -114,6 +132,7 @@ SonarQube/
     rds.yaml
     ec2.yaml
     alb-cloudfront.yaml
+    iam-sonarqube-ec2.yaml
     github-runner-ec2.yaml
     github-oidc.yaml
 examples/github-actions/sonarqube.yml

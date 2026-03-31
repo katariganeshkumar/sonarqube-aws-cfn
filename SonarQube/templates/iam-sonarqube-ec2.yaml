@@ -1,0 +1,70 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Standalone IAM role and instance profile for SonarQube EC2 (SSM + read RDS secret). Use the profile ARN as ExistingSonarQubeInstanceProfileArn on the main stack, or manage equivalent policies yourself.
+
+Parameters:
+  DbSecretArn:
+    Type: String
+    Description: Secrets Manager ARN for the PostgreSQL master secret SonarQube user data reads (match the secret created by the RDS nested stack or your own).
+
+  SonarQubeIamRoleName:
+    Type: String
+    Default: SonarQubeEc2DevRole
+    AllowedPattern: '^[a-zA-Z0-9+=,.@_-]{1,64}$'
+    Description: IAM role name (must be unique in the account).
+
+  SonarQubeInstanceProfileName:
+    Type: String
+    Default: SonarQubeEc2DevProfile
+    AllowedPattern: '^[a-zA-Z0-9+=,.@_-]{1,128}$'
+    Description: Instance profile name (must be unique in the account).
+
+  PermissionsBoundaryArn:
+    Type: String
+    Default: ''
+    Description: Optional IAM permissions boundary ARN attached to the role.
+
+Conditions:
+  UsePermissionsBoundary: !Not [!Equals [!Ref PermissionsBoundaryArn, '']]
+
+Resources:
+  SonarQubeEc2Role:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Ref SonarQubeIamRoleName
+      PermissionsBoundary: !If
+        - UsePermissionsBoundary
+        - !Ref PermissionsBoundaryArn
+        - !Ref AWS::NoValue
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Policies:
+        - PolicyName: ReadSonarDbSecret
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - secretsmanager:GetSecretValue
+                Resource: !Ref DbSecretArn
+
+  SonarQubeEc2InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      InstanceProfileName: !Ref SonarQubeInstanceProfileName
+      Roles:
+        - !Ref SonarQubeEc2Role
+
+Outputs:
+  SonarQubeInstanceProfileArn:
+    Description: Pass to dev-sonar-setup as ExistingSonarQubeInstanceProfileArn.
+    Value: !GetAtt SonarQubeEc2InstanceProfile.Arn
+
+  SonarQubeInstanceRoleArn:
+    Value: !GetAtt SonarQubeEc2Role.Arn
