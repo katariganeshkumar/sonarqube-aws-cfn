@@ -1,0 +1,34 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Attach KMS permissions to an existing EC2 instance role (SSM Session Manager + Secrets Manager when a customer managed key is used).
+
+Parameters:
+  Ec2InstanceRoleName:
+    Type: String
+    Default: test-ec2-login
+    Description: IAM role name used by the instance profile (not the profile name).
+
+  KmsKeyArn:
+    Type: String
+    Description: KMS key ARN from the AccessDenied error (kms:Decrypt). Also ensure the KMS key policy allows this role.
+
+Resources:
+  Ec2RoleKmsPolicy:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: !Sub '${Ec2InstanceRoleName}-ssm-secrets-kms'
+      Roles:
+        - !Ref Ec2InstanceRoleName
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: KmsForSsmSessionAndSecretsManager
+            Effect: Allow
+            Action:
+              - kms:Decrypt
+              - kms:DescribeKey
+              - kms:GenerateDataKey
+            Resource: !Ref KmsKeyArn
+
+Outputs:
+  PolicyName:
+    Value: !Ref Ec2RoleKmsPolicy

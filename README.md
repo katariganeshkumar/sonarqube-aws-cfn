@@ -7,9 +7,9 @@ This repository defines a **dev-only** **SonarQube** deployment on **EC2 (Ubuntu
 | Piece | Template | Role |
 |--------|-----------|------|
 | **RDS** | `SonarQube/templates/rds.yaml` | PostgreSQL, Secrets Manager master secret, DB subnet group |
-| **EC2 (SonarQube)** | `SonarQube/templates/ec2.yaml` | **t3.medium**, **50 GiB gp3** root, Ubuntu, Docker, SonarQube on **port 9000** |
+| **EC2 (SonarQube)** | `SonarQube/templates/ec2.yaml` | **t3.medium**, **50 GiB gp3**; uses existing instance profile (**`test-ec2-login`** by default), no IAM in template |
 | **ALB + CloudFront** | `SonarQube/templates/alb-cloudfront.yaml` | Internal ALB :80 to EC2:9000; CloudFront VPC origin; **HTTPS** viewers |
-| **EC2 (GitHub runners)** | `SonarQube/templates/github-runner-ec2.yaml` | Optional Auto Scaling Group (**20 GiB gp3**), GitHub Actions runner |
+| **EC2 (GitHub runner)** | `SonarQube/templates/github-runner-ec2.yaml` | **t3.medium** by default (**20 GiB gp3**), **Name** **`github-runner`**; Actions runner tarball in **`~/actions-runner`** (you run **`config.sh`** yourself) |
 | **Root stack** | `SonarQube/stacks/dev-sonar-setup.yaml` | Security groups, optional **Instance Connect Endpoint**, nested stacks |
 | **IAM (optional)** | `SonarQube/templates/iam-sonarqube-ec2.yaml` | Deploy separately for a **named** SonarQube EC2 role + instance profile |
 
@@ -28,9 +28,16 @@ Set **`SonarQubeIngressCidr`** (and **`InstanceConnectClientCidr`**) to your **V
 
 After first login, set **Administration - General - Server base URL** in SonarQube to your **`CloudFrontUrl`** so redirects and links match the hostname clients use.
 
-### Optional self-hosted GitHub Actions runners
+### GitHub runner EC2 (separate stack)
 
-When **`EnableGitHubRunners`** is **`true`**, the stack deploys **`github-runner-ec2.yaml`**. Supply a registration token (**`env/github-runner.env`**) as before.
+The optional runner is **one EC2** (default **Name** **`github-runner`**) with the **actions/runner** tarball unpacked under **`/home/ubuntu/actions-runner`**. CloudFormation does **not** register the runner with GitHub; connect with **SSM** or **SSH** and run **`./config.sh`** (and **`./svc.sh`**) when you are ready.
+
+1. Edit **`parameters/github-runners.json`**: **`VpcId`** and **`RunnerSubnetId`** must be the **same VPC** as SonarQube (match **`VpcId`** and the **first** **`AppSubnetIds`** entry in **`parameters/dev.json`**). Wrong IDs fail validation with *parameter value … does not exist*. **`LatestAmiId`**, optional **`RunnerKmsKeyArn`** (**`""`** if no CMK).
+2. Run **`./scripts/deploy-github-runners.sh`** (needs **`.env`**: **`AWS_REGION`**, **`CFN_TEMPLATE_BUCKET`**).
+
+Default stack name: **`github-runners-dev`**. Optional env overrides: **`env/github-runner.env.example`**.
+
+**Same stack as SonarQube:** set **`EnableGitHubRunners`** to **`true`** in **`parameters/dev.json`**; the runner uses the **first** subnet in **`RunnerSubnetIds`**.
 
 ## Prerequisites
 
@@ -40,18 +47,26 @@ When **`EnableGitHubRunners`** is **`true`**, the stack deploys **`github-runner
 
 ## IAM for the SonarQube EC2 instance
 
-By default the nested **`ec2.yaml`** stack creates its own **`AWS::IAM::Role`** and **instance profile**: **`AmazonSSMManagedInstanceCore`** plus **`secretsmanager:GetSecretValue`** on the RDS master secret. Root stack outputs **`SonarQubeInstanceProfileArn`** and **`SonarQubeInstanceRoleArn`** (role output only when the stack created the role).
+This stack **does not create** an IAM role for SonarQube. The EC2 instance uses an **existing** IAM **instance profile** whose name you set with **`SonarQubeEc2InstanceProfileName`** (default **`test-ec2-login`**).
 
-You can control this in three ways:
+That role (behind the profile) must allow:
 
-1. **Stable role name (still created by CloudFormation)**  
-   Set **`SonarQubeIamRoleName`** on the root stack (and in **`parameters/dev.json`** if you use it). Leave **`ExistingSonarQubeInstanceProfileArn`** empty.
+- **SSM** (for example **`AmazonSSMManagedInstanceCore`**) so you can use Session Manager.
+- **`secretsmanager:GetSecretValue`** on the **RDS master secret** this stack creates (see output **`DbSecretArn`**) so user data can read DB credentials.
+- If your org uses a **customer managed KMS key** for Session Manager or for the Secrets Manager secret, the role also needs **`kms:Decrypt`** (and usually **`kms:GenerateDataKey`**, **`kms:DescribeKey`**) on that key. Without it, SSM shows *AccessDeniedException* on **`kms:Decrypt`** during the session handshake.
 
-2. **Fully separate IAM stack (your own template, predictable names)**  
-   After you know **`DbSecretArn`** (for example from an **`RdsNested`** deploy or the Secrets Manager console), deploy **`SonarQube/templates/iam-sonarqube-ec2.yaml`** as its own stack. Use outputs **`SonarQubeInstanceProfileArn`** as **`ExistingSonarQubeInstanceProfileArn`** on **`dev-sonar-setup`** so the main stack **does not** create another SonarQube EC2 role.
+Attach KMS access with CloudFormation (one-time per role/key):
 
-3. **Bring your own instance profile**  
-   Create the role and instance profile however your organization requires (console, Terraform, separate repo). Attach at least SSM Session Manager access and **`secretsmanager:GetSecretValue`** on the same secret ARN the EC2 user data uses. Set **`ExistingSonarQubeInstanceProfileArn`** to that profile’s ARN.
+```bash
+./scripts/deploy-ec2-role-kms.sh 'arn:aws:kms:REGION:ACCOUNT:key/KEY-ID'
+# or: KMS_KEY_ARN=arn:aws:kms:... ./scripts/deploy-ec2-role-kms.sh
+```
+
+Template: **`SonarQube/stacks/ec2-role-kms-access.yaml`**. If sessions still fail, add **`arn:aws:iam::ACCOUNT:role/test-ec2-login`** (or your role name) as an allowed **Principal** on the **KMS key policy** in the KMS console.
+
+Override the profile name in **`parameters/dev.json`** if your profile is named differently.
+
+The optional template **`SonarQube/templates/iam-sonarqube-ec2.yaml`** is only if you want CloudFormation to create a dedicated SonarQube role/profile in another stack; it is **not** wired into the main stack by default.
 
 ## Configure parameters
 
@@ -62,8 +77,16 @@ You can control this in three ways:
    - **`SonarQubeIngressCidr`** — who may call SonarQube on **9000** (often VPC CIDR).
    - **`EnableInstanceConnectEndpoint`** — **`true`** / **`false`**.
    - **`InstanceConnectClientCidr`** — who may use the endpoint on **443** (often same as VPC CIDR).
-   - **`SonarQubeIamRoleName`** — optional fixed IAM role name when this repo creates the SonarQube EC2 role.
-   - **`ExistingSonarQubeInstanceProfileArn`** — optional; when set, skips creating the SonarQube EC2 IAM role in **`ec2.yaml`** (use with **`iam-sonarqube-ec2.yaml`** or your own profile).
+   - **`SonarQubeEc2InstanceProfileName`** — existing IAM instance profile for SonarQube EC2 (default **`test-ec2-login`**).
+   - **`DatabaseSubnetIds`** — DB subnets first (e.g. **`340b-cicd-subnet-db-b-us-east-1`** → **`subnet-0481b921cc6a32ccd`**), then a second AZ (required by RDS).
+   - **`AppSubnetIds`** / **`RunnerSubnetIds`** — tools subnet first, then the other AZ for the internal ALB. SonarQube EC2 and the Instance Connect Endpoint use the **first** subnet in **`AppSubnetIds`**. When **`EnableGitHubRunners`** is **`true`**, the runner EC2 uses the **first** subnet in **`RunnerSubnetIds`**. The standalone **`github-runners.json`** file uses a single **`RunnerSubnetId`**. Run **`./scripts/list-vpc-subnets.sh <vpc-id>`** if IDs differ in your account.
+
+**Subnet layout (340b-cicd-style):** RDS subnet group and internal ALB each need subnets in **two AZs**. **`DatabaseSubnetIds`** should lead with **db-b**, then the other AZ; **`AppSubnetIds`** / **`RunnerSubnetIds`** should lead with **tools-a**, then the other AZ. **Subnet IDs are per VPC** — copy them from the SonarQube EC2 details pane or run **`./scripts/list-vpc-subnets.sh <vpc-id>`** (e.g. **`vpc-0310ae16622ddb42b`** if that is your live VPC).
+
+| Name (tag) | Example ID (replace from your VPC) | AZ | Use |
+|------------|-------------------------------------|-----|-----|
+| `340b-cicd-subnet-db-b-us-east-1` | *(from `list-vpc-subnets.sh`)* | us-east-1b | RDS (**first** in **`DatabaseSubnetIds`**) |
+| `340b-cicd-subnet-tools-a-us-east-1` | `subnet-03a70b5ee9312b3d` | us-east-1a | SonarQube EC2, EIC, runners (**first** in app/runner lists) — only valid for the VPC where that subnet exists |
 
 Discover VPC/subnets:
 
@@ -71,9 +94,7 @@ Discover VPC/subnets:
 export AWS_REGION=us-east-1
 aws ec2 describe-vpcs --region "$AWS_REGION" \
   --query 'Vpcs[*].{VpcId:VpcId,Name:Tags[?Key==`Name`]|[0].Value,Cidr:CidrBlock}' --output table
-aws ec2 describe-subnets --region "$AWS_REGION" \
-  --filters "Name=vpc-id,Values=vpc-0319bb1c6528dd476" \
-  --query 'Subnets[*].{SubnetId:SubnetId,AZ:AvailabilityZone,Name:Tags[?Key==`Name`]|[0].Value}' --output table
+./scripts/list-vpc-subnets.sh vpc-YOUR_VPC_ID
 ```
 
 Resolve the CloudFront prefix list ID if not in **us-east-1**:
@@ -88,11 +109,15 @@ Optional **`SshIngressCidr`** for direct SSH to the SonarQube instance (in addit
 
 ## Deploy (package + deploy)
 
+**`scripts/deploy.sh`** needs **Python 3** on your PATH: it turns **`parameters/dev.json`** into **`Key=Value`** overrides for the main stack (AWS CLI does not allow mixing **`file://`** with extra overrides).
+
+After the main stack finishes, it runs **`scripts/deploy-github-runners.sh`** (unless **`SKIP_GITHUB_RUNNERS_DEPLOY=true`** is set), which deploys **`github-runners-dev`** from **`parameters/github-runners.json`** (no GitHub token required).
+
 ```bash
 ./scripts/deploy.sh
 ```
 
-**Manual:** `aws cloudformation package` on **`SonarQube/stacks/dev-sonar-setup.yaml`**, then **`deploy`** with **`file://parameters/dev.json`**.
+**Manual:** `aws cloudformation package` on **`SonarQube/stacks/dev-sonar-setup.yaml`**, then **`deploy`** with **`--parameter-overrides`** as **`Key=Value`** pairs (or a single **`file://`** argument only if you are not adding overrides from the environment).
 
 After deploy, use outputs **`CloudFrontUrl`** (when CloudFront is enabled), **`SonarQubeUrl`**, **`SonarQubePrivateIp`**, **`Ec2InstanceId`**, and optionally **`InstanceConnectEndpointId`**.
 
@@ -100,6 +125,19 @@ After deploy, use outputs **`CloudFrontUrl`** (when CloudFront is enabled), **`S
 
 ```bash
 ./scripts/delete-stack.sh
+```
+
+To remove **everything** this repo typically creates (GitHub runners stack, then main **`STACK_NAME`**, then optional **`ec2-role-kms-access`** if present):
+
+```bash
+./scripts/delete-all-stacks.sh
+# non-interactive: ./scripts/delete-all-stacks.sh --yes
+```
+
+If you only use **`delete-stack.sh`**, delete **`github-runners-dev`** yourself first if it exists:
+
+```bash
+aws cloudformation delete-stack --stack-name github-runners-dev --region "$AWS_REGION"
 ```
 
 ## GitHub Actions and Sonar scanner
@@ -120,6 +158,9 @@ Deploy **`SonarQube/templates/github-oidc.yaml`** as a separate stack for CI IAM
 | Docker pull fails | **NAT** / egress for private subnets; **security group egress** all. |
 | RDS connection errors | RDS SG allows **5432** from the SonarQube EC2 SG. |
 | Instance Connect / SSH fails | **`InstanceConnectClientCidr`** includes your source; EC2 SG allows **22** from the endpoint SG (when EIC is enabled). |
+| SSM Session Manager: **`kms:Decrypt` AccessDenied** on instance role | Org CMK for SSM/Secrets: run **`./scripts/deploy-ec2-role-kms.sh`** with that key ARN; update **KMS key policy** to allow the EC2 role. |
+| No **github-runner** EC2 | Run **`./scripts/deploy-github-runners.sh`**. **`VpcId`** / **`RunnerSubnetId`** must match **`parameters/dev.json`** (same VPC as SonarQube; **`RunnerSubnetId`** = first **`AppSubnetIds`** is a safe default). |
+| **`github-runners-dev`** *ROLLBACK_COMPLETE* | CloudFormation cannot update that state. **`aws cloudformation delete-stack --stack-name github-runners-dev --region $AWS_REGION`**, wait for delete, fix **`parameters/github-runners.json`**, deploy again. |
 | `package` fails | **S3 bucket** in region; **`s3:PutObject`** on the prefix. |
 
 ## Layout
@@ -138,10 +179,22 @@ SonarQube/
 examples/github-actions/sonarqube.yml
 env/github-runner.env.example
 parameters/dev.json
+parameters/github-runners.json
 scripts/deploy.sh
+scripts/deploy-github-runners.sh
+scripts/list-vpc-subnets.sh
 scripts/delete-stack.sh
+scripts/delete-all-stacks.sh
+SonarQube/stacks/github-runners-only.yaml
+SonarQube/stacks/ec2-role-kms-access.yaml
+scripts/deploy-ec2-role-kms.sh
 ```
 
 ## License
 
 Add your license terms here if you publish this repository.
+
+
+
+
+to delete all - ./scripts/delete-all-stacks.sh --yes

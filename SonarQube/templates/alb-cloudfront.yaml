@@ -62,7 +62,7 @@ Resources:
       VpcOriginEndpointConfig:
         Arn: !Ref SonarQubeAlb
         HTTPPort: 80
-        Name: !Sub 'sonarqube-vpc-origin-${AWS::StackName}'
+        Name: sonarqube-vpc-origin-dev
         OriginProtocolPolicy: http-only
 
   SonarQubeDistribution:

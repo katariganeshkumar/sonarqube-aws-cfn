@@ -1,5 +1,5 @@
 AWSTemplateFormatVersion: '2010-09-09'
-Description: SonarQube EC2 (dev) on Ubuntu — IAM, launch template (Docker + SonarQube), instance (no load balancer).
+Description: SonarQube EC2 (dev) on Ubuntu — launch template (Docker + SonarQube). Uses an existing IAM instance profile only (no IAM resources in this template).
 
 Parameters:
   AppSubnetIds:
@@ -25,75 +25,33 @@ Parameters:
     Type: String
     Default: sonarqube
 
-  ExistingSonarQubeInstanceProfileArn:
+  SonarQubeEc2InstanceProfileName:
     Type: String
-    Default: ''
-    Description: If set, the stack does not create an IAM role or instance profile; use your own profile ARN (must allow SSM + secretsmanager:GetSecretValue on DbSecretArn).
+    Default: test-ec2-login
+    AllowedPattern: '^[a-zA-Z0-9+=,.@_-]{1,128}$'
+    Description: Existing IAM instance profile name (must exist in the account; role needs SSM + secretsmanager:GetSecretValue on DbSecretArn).
 
-  SonarQubeIamRoleName:
+  SonarQubeEc2NameTag:
     Type: String
-    Default: ''
-    AllowedPattern: '^$|^[a-zA-Z0-9+=,.@_-]{1,64}$'
-    Description: Optional IAM role name when this stack creates the role (leave empty for AWS-generated).
+    Default: sonarqube-dev
+    AllowedPattern: '^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,127}$'
+    Description: EC2 Name tag and launch template name prefix (console display).
 
 Mappings:
   AmiDevice:
     ubuntu:
       Root: /dev/sda1
 
-Conditions:
-  CreateSonarIam: !Equals [!Ref ExistingSonarQubeInstanceProfileArn, '']
-  UseNamedSonarRole: !And
-    - !Condition CreateSonarIam
-    - !Not [!Equals [!Ref SonarQubeIamRoleName, '']]
-
 Resources:
-  Ec2InstanceRole:
-    Type: AWS::IAM::Role
-    Condition: CreateSonarIam
-    Properties:
-      RoleName: !If
-        - UseNamedSonarRole
-        - !Ref SonarQubeIamRoleName
-        - !Ref AWS::NoValue
-      AssumeRolePolicyDocument:
-        Version: '2012-10-17'
-        Statement:
-          - Effect: Allow
-            Principal:
-              Service: ec2.amazonaws.com
-            Action: sts:AssumeRole
-      ManagedPolicyArns:
-        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
-      Policies:
-        - PolicyName: ReadSonarDbSecret
-          PolicyDocument:
-            Version: '2012-10-17'
-            Statement:
-              - Effect: Allow
-                Action:
-                  - secretsmanager:GetSecretValue
-                Resource: !Ref DbSecretArn
-
-  Ec2InstanceProfile:
-    Type: AWS::IAM::InstanceProfile
-    Condition: CreateSonarIam
-    Properties:
-      Roles:
-        - !Ref Ec2InstanceRole
-
   SonarQubeLaunchTemplate:
     Type: AWS::EC2::LaunchTemplate
     Properties:
-      LaunchTemplateName: sonarqube-dev-lt
+      LaunchTemplateName: !Sub '${SonarQubeEc2NameTag}-lt'
       LaunchTemplateData:
         ImageId: !Ref LatestAmiId
         InstanceType: t3.medium
         IamInstanceProfile:
-          Arn: !If
-            - CreateSonarIam
-            - !GetAtt Ec2InstanceProfile.Arn
-            - !Ref ExistingSonarQubeInstanceProfileArn
+          Arn: !Sub 'arn:aws:iam::${AWS::AccountId}:instance-profile/${SonarQubeEc2InstanceProfileName}'
         SecurityGroupIds:
           - !Ref Ec2SecurityGroupId
         BlockDeviceMappings:
@@ -110,6 +68,8 @@ Resources:
                 #!/bin/bash
                 set -euo pipefail
                 export DEBIAN_FRONTEND=noninteractive
+                echo 'vm.max_map_count=262144' > /etc/sysctl.d/99-sonarqube.conf
+                sysctl -p /etc/sysctl.d/99-sonarqube.conf
                 apt-get update -qq
                 apt-get install -y docker.io jq awscli
                 systemctl enable --now docker
@@ -142,6 +102,9 @@ Resources:
         LaunchTemplateId: !Ref SonarQubeLaunchTemplate
         Version: !GetAtt SonarQubeLaunchTemplate.LatestVersionNumber
       SubnetId: !Select [0, !Ref AppSubnetIds]
+      Tags:
+        - Key: Name
+          Value: !Ref SonarQubeEc2NameTag
 
 Outputs:
   InstanceId:
@@ -151,13 +114,5 @@ Outputs:
     Value: !GetAtt SonarQubeInstance.PrivateIp
 
   SonarQubeInstanceProfileArn:
-    Description: Instance profile attached to the SonarQube EC2 instance.
-    Value: !If
-      - CreateSonarIam
-      - !GetAtt Ec2InstanceProfile.Arn
-      - !Ref ExistingSonarQubeInstanceProfileArn
-
-  SonarQubeInstanceRoleArn:
-    Condition: CreateSonarIam
-    Description: IAM role ARN when this stack created the role (empty when using ExistingSonarQubeInstanceProfileArn).
-    Value: !GetAtt Ec2InstanceRole.Arn
+    Description: IAM instance profile ARN attached to the SonarQube EC2 instance.
+    Value: !Sub 'arn:aws:iam::${AWS::AccountId}:instance-profile/${SonarQubeEc2InstanceProfileName}'

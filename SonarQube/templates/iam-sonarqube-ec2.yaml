@@ -1,5 +1,5 @@
 AWSTemplateFormatVersion: '2010-09-09'
-Description: Standalone IAM role and instance profile for SonarQube EC2 (SSM + read RDS secret). Use the profile ARN as ExistingSonarQubeInstanceProfileArn on the main stack, or manage equivalent policies yourself.
+Description: Optional standalone IAM role + instance profile for SonarQube EC2 (SSM + RDS secret). Main dev stack uses a pre-existing profile (default test-ec2-login); deploy this only if you want CFN-managed IAM in a separate stack.
 
 Parameters:
   DbSecretArn:

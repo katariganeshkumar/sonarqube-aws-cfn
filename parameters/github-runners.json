@@ -1,0 +1,9 @@
+[
+  { "ParameterKey": "VpcId", "ParameterValue": "vpc-0319bb1c6528dd476" },
+  { "ParameterKey": "RunnerSubnetId", "ParameterValue": "subnet-03a79b5dcff917a36" },
+  { "ParameterKey": "LatestAmiId", "ParameterValue": "ami-00de3875b03809ec5" },
+  { "ParameterKey": "GitHubRunnerInstanceType", "ParameterValue": "t3.medium" },
+  { "ParameterKey": "GitHubRunnerVersion", "ParameterValue": "2.321.0" },
+  { "ParameterKey": "RunnerEc2Name", "ParameterValue": "github-runner" },
+  { "ParameterKey": "RunnerKmsKeyArn", "ParameterValue": "" }
+]

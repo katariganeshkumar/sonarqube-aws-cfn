@@ -41,36 +41,28 @@ aws cloudformation package \
   --s3-bucket "$CFN_TEMPLATE_BUCKET" \
   --output-template-file "$OUTPUT_PATH"
 
-DEPLOY_OVERRIDES=( "file://$PARAM_PATH" )
+# aws cloudformation deploy --parameter-overrides accepts only Key=Value when mixing with env overrides;
+# file:// is rejected in that case (CLI: "must be of format Key=Value").
+DEPLOY_OVERRIDES=()
+while IFS= read -r line; do
+  [[ -n "$line" ]] && DEPLOY_OVERRIDES+=( "$line" )
+done < <(python3 -c "
+import json, sys
+path = sys.argv[1]
+with open(path, encoding='utf-8') as f:
+    for p in json.load(f):
+        if p.get('UsePreviousValue'):
+            continue
+        k = p.get('ParameterKey')
+        if not k:
+            continue
+        v = p.get('ParameterValue', '')
+        if v is None:
+            v = ''
+        print(f'{k}={v}')
+" "$PARAM_PATH") || { echo "Failed to parse parameters JSON (need python3): $PARAM_PATH" >&2; exit 1; }
 
-# Optional: env/github-runner.env (see env/github-runner.env.example) — values override the JSON file.
-if [[ -n "${ENABLE_GITHUB_RUNNERS:-}" ]]; then
-  DEPLOY_OVERRIDES+=( "EnableGitHubRunners=$ENABLE_GITHUB_RUNNERS" )
-fi
-if [[ -n "${RUNNER_SUBNET_IDS:-}" ]]; then
-  DEPLOY_OVERRIDES+=( "RunnerSubnetIds=$RUNNER_SUBNET_IDS" )
-fi
-if [[ -n "${GITHUB_REPOSITORY_URL:-}" ]]; then
-  DEPLOY_OVERRIDES+=( "GitHubRepositoryUrl=$GITHUB_REPOSITORY_URL" )
-fi
-if [[ -n "${GITHUB_RUNNER_REGISTRATION_TOKEN:-}" ]]; then
-  DEPLOY_OVERRIDES+=( "GitHubRunnerRegistrationToken=$GITHUB_RUNNER_REGISTRATION_TOKEN" )
-fi
-if [[ -n "${GITHUB_RUNNER_INSTANCE_COUNT:-}" ]]; then
-  DEPLOY_OVERRIDES+=( "GitHubRunnerInstanceCount=$GITHUB_RUNNER_INSTANCE_COUNT" )
-fi
-if [[ -n "${GITHUB_RUNNER_INSTANCE_TYPE:-}" ]]; then
-  DEPLOY_OVERRIDES+=( "GitHubRunnerInstanceType=$GITHUB_RUNNER_INSTANCE_TYPE" )
-fi
-if [[ -n "${GITHUB_RUNNER_LABELS:-}" ]]; then
-  DEPLOY_OVERRIDES+=( "GitHubRunnerLabels=$GITHUB_RUNNER_LABELS" )
-fi
-if [[ -n "${GITHUB_RUNNER_NAME_PREFIX:-}" ]]; then
-  DEPLOY_OVERRIDES+=( "GitHubRunnerNamePrefix=$GITHUB_RUNNER_NAME_PREFIX" )
-fi
-if [[ -n "${GITHUB_RUNNER_VERSION:-}" ]]; then
-  DEPLOY_OVERRIDES+=( "GitHubRunnerVersion=$GITHUB_RUNNER_VERSION" )
-fi
+# GitHub runners use stack github-runners-only (see tail of this script). Do not merge runner token into the main stack.
 
 echo "Deploying stack '$STACK_NAME' in $AWS_REGION ..."
 aws cloudformation deploy \
@@ -80,9 +72,19 @@ aws cloudformation deploy \
   --capabilities CAPABILITY_IAM \
   --parameter-overrides "${DEPLOY_OVERRIDES[@]}"
 
-echo "Done. Outputs:"
+echo "Done. Main stack outputs:"
 aws cloudformation describe-stacks \
   --region "$AWS_REGION" \
   --stack-name "$STACK_NAME" \
   --query 'Stacks[0].Outputs' \
   --output table
+
+if [[ "${SKIP_GITHUB_RUNNERS_DEPLOY:-}" == "true" ]]; then
+  echo ""
+  echo "Skipping GitHub runners stack (SKIP_GITHUB_RUNNERS_DEPLOY=true)."
+else
+  echo ""
+  echo "GitHub runners stack (github-runners-only) ..."
+  # shellcheck disable=SC1091
+  bash "$ROOT/scripts/deploy-github-runners.sh"
+fi
