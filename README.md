@@ -13,7 +13,7 @@ This repository defines a **dev-only** **SonarQube** deployment on **EC2 (Ubuntu
 | **Root stack** | `SonarQube/stacks/dev-sonar-setup.yaml` | Security groups, optional **Instance Connect Endpoint**, nested stacks |
 | **IAM (optional)** | `SonarQube/templates/iam-sonarqube-ec2.yaml` | Deploy separately for a **named** SonarQube EC2 role + instance profile |
 
-The SonarQube **compute OS is Ubuntu Server 22.04 LTS (Jammy)**. User data installs `docker.io`, `jq`, and `awscli`, then runs **`sonarqube:lts-community`** against RDS.
+The SonarQube **compute OS is Ubuntu Server 22.04 LTS (Jammy)**. User data installs **OpenJDK 17**, downloads the **SonarQube Community** zip from SonarSource, appends **JDBC** settings for **RDS**, and runs **`sonarqube.service`** via **systemd** (listening on **9000**). No Docker.
 
 ### How to connect
 
@@ -42,7 +42,7 @@ Default stack name: **`github-runners-dev`**. Optional env overrides: **`env/git
 ## Prerequisites
 
 - **VPC** with at least **two** private subnets in **different AZs** (RDS subnet group and internal ALB).
-- **NAT** (or egress path) if SonarQube EC2 is private and must pull Docker images and call Secrets Manager.
+- **NAT** (or egress path) if SonarQube EC2 is private and must download the SonarQube zip and call Secrets Manager.
 - **AWS CLI** and an **S3 bucket** for **`aws cloudformation package`**.
 
 ## IAM for the SonarQube EC2 instance
@@ -52,10 +52,20 @@ This stack **does not create** an IAM role for SonarQube. The EC2 instance uses 
 That role (behind the profile) must allow:
 
 - **SSM** (for example **`AmazonSSMManagedInstanceCore`**) so you can use Session Manager.
-- **`secretsmanager:GetSecretValue`** on the **RDS master secret** this stack creates (see output **`DbSecretArn`**) so user data can read DB credentials.
+- **`secretsmanager:GetSecretValue`** on the **RDS master secret** this stack creates (see output **`DbSecretArn`**) so user data can read DB credentials. **If this is missing, user data fails, SonarQube never starts, the ALB target stays unhealthy, and CloudFront returns 502.** Example inline policy resource: the full **`DbSecretArn`** from stack outputs, or **`arn:aws:secretsmanager:REGION:ACCOUNT:secret:sonarqube/dev/rds-master-*`** if your secret name matches that prefix.
 - If your org uses a **customer managed KMS key** for Session Manager or for the Secrets Manager secret, the role also needs **`kms:Decrypt`** (and usually **`kms:GenerateDataKey`**, **`kms:DescribeKey`**) on that key. Without it, SSM shows *AccessDeniedException* on **`kms:Decrypt`** during the session handshake.
 
-Attach KMS access with CloudFormation (one-time per role/key):
+Grant **Secrets Manager** read on the RDS secret to **`test-ec2-login`** (required for SonarQube EC2 user data; without it **`/opt/sonarqube`** and **`sonarqube.service`** are never created):
+
+```bash
+./scripts/attach-ec2-role-rds-secret.sh
+# or pass the ARN explicitly:
+# ./scripts/attach-ec2-role-rds-secret.sh 'arn:aws:secretsmanager:us-east-1:ACCOUNT:secret:sonarqube/dev/rds-master-XXXXXX'
+```
+
+Then on the instance: **`sudo cloud-init clean --logs`** and **`sudo reboot`** so user data runs again (or terminate the instance and let the stack replace it).
+
+Attach KMS access with CloudFormation when the secret or SSM uses a CMK (one-time per role/key):
 
 ```bash
 ./scripts/deploy-ec2-role-kms.sh 'arn:aws:kms:REGION:ACCOUNT:key/KEY-ID'
@@ -78,6 +88,7 @@ The optional template **`SonarQube/templates/iam-sonarqube-ec2.yaml`** is only i
    - **`EnableInstanceConnectEndpoint`** — **`true`** / **`false`**.
    - **`InstanceConnectClientCidr`** — who may use the endpoint on **443** (often same as VPC CIDR).
    - **`SonarQubeEc2InstanceProfileName`** — existing IAM instance profile for SonarQube EC2 (default **`test-ec2-login`**).
+   - **`SonarQubeDistributionVersion`** — Community zip version (default **9.9.4.87374** LTS); change if the download in user data fails.
    - **`DatabaseSubnetIds`** — DB subnets first (e.g. **`340b-cicd-subnet-db-b-us-east-1`** → **`subnet-0481b921cc6a32ccd`**), then a second AZ (required by RDS).
    - **`AppSubnetIds`** / **`RunnerSubnetIds`** — tools subnet first, then the other AZ for the internal ALB. SonarQube EC2 and the Instance Connect Endpoint use the **first** subnet in **`AppSubnetIds`**. When **`EnableGitHubRunners`** is **`true`**, the runner EC2 uses the **first** subnet in **`RunnerSubnetIds`**. The standalone **`github-runners.json`** file uses a single **`RunnerSubnetId`**. Run **`./scripts/list-vpc-subnets.sh <vpc-id>`** if IDs differ in your account.
 
@@ -121,6 +132,19 @@ After the main stack finishes, it runs **`scripts/deploy-github-runners.sh`** (u
 
 After deploy, use outputs **`CloudFrontUrl`** (when CloudFront is enabled), **`SonarQubeUrl`**, **`SonarQubePrivateIp`**, **`Ec2InstanceId`**, and optionally **`InstanceConnectEndpointId`**.
 
+### SonarQube web UI login (first time)
+
+SonarQube’s **default administrator account** is set by the product, not by this CloudFormation repo:
+
+| Field | Value |
+|--------|--------|
+| **Login** | **`admin`** |
+| **Password** | **`admin`** |
+
+On first sign-in, SonarQube **requires you to change** the `admin` password. This is **not** stored in `parameters/*.json` or in user data on purpose.
+
+**Different from RDS:** The database user **`sonaradmin`** (and its random password in **Secrets Manager** / output **`DbSecretArn`**) is only for **PostgreSQL** (`sonar.jdbc.*`). Do **not** use that password expecting it to be the SonarQube UI login unless you have changed SonarQube’s users yourself.
+
 ## Delete the stack
 
 ```bash
@@ -153,9 +177,11 @@ Deploy **`SonarQube/templates/github-oidc.yaml`** as a separate stack for CI IAM
 
 | Symptom | Things to check |
 |--------|-------------------|
-| CloudFront 502/503 | SonarQube still starting; ALB target health; EC2 allows **9000** from **`AlbSecurityGroup`**; prefix list ID matches **region**. |
+| CloudFront **502** | Use the exact **`CloudFrontUrl`** from stack outputs (hostname is easy to mistype, e.g. **`nlh`** vs **`nih`**). In **EC2 → Target Groups → Health**, if the SonarQube target is **unhealthy**, nothing is listening on **9000**. On the SonarQube instance, **`sudo tail -200 /var/log/cloud-init-output.log`**: if you see **`GetSecretValue` AccessDenied**, attach **`secretsmanager:GetSecretValue`** on **`DbSecretArn`** to the instance profile role (**`test-ec2-login`**), then run **`sudo cloud-init clean --logs`** and **`sudo reboot`** so user data runs again—or start the container manually after fixing IAM. Also confirm **`CloudFrontVpcOriginPrefixListId`** is correct for your **region** (default **`pl-3b927c52`** is **us-east-1**). |
+| CloudFront 503 | Often **ALB** with no healthy targets (same checks as 502). |
 | Cannot open SonarQube on private IP | Client IP must fall under **`SonarQubeIngressCidr`**. |
-| Docker pull fails | **NAT** / egress for private subnets; **security group egress** all. |
+| SonarQube zip download fails | **NAT** / HTTPS egress to **`binaries.sonarsource.com`**; **`SonarQubeDistributionVersion`** in **`parameters/dev.json`** must match a real zip on the distribution server (update if you get **404**). |
+| Log: **`Process exited with exit value [ElasticSearch]: 78`** (crash loop) | Read **`/opt/sonarqube/logs/es.log`**. If it says **`initial heap size ... not equal to maximum heap size`**, set **`sonar.search.javaOpts`** so **`-Xms` and `-Xmx` match** (e.g. **`-Xms512m -Xmx512m`** in **`/opt/sonarqube/conf/sonar.properties`**), then **`sudo systemctl restart sonarqube`**. Also ensure **`vm.max_map_count`** is high enough (e.g. **524288**) and the **`sonarqube.service`** has **`LimitMEMLOCK=infinity`**. |
 | RDS connection errors | RDS SG allows **5432** from the SonarQube EC2 SG. |
 | Instance Connect / SSH fails | **`InstanceConnectClientCidr`** includes your source; EC2 SG allows **22** from the endpoint SG (when EIC is enabled). |
 | SSM Session Manager: **`kms:Decrypt` AccessDenied** on instance role | Org CMK for SSM/Secrets: run **`./scripts/deploy-ec2-role-kms.sh`** with that key ARN; update **KMS key policy** to allow the EC2 role. |
@@ -185,6 +211,7 @@ scripts/deploy-github-runners.sh
 scripts/list-vpc-subnets.sh
 scripts/delete-stack.sh
 scripts/delete-all-stacks.sh
+scripts/attach-ec2-role-rds-secret.sh
 SonarQube/stacks/github-runners-only.yaml
 SonarQube/stacks/ec2-role-kms-access.yaml
 scripts/deploy-ec2-role-kms.sh
@@ -196,5 +223,3 @@ Add your license terms here if you publish this repository.
 
 
 
-
-to delete all - ./scripts/delete-all-stacks.sh --yes

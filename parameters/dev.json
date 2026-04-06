@@ -1,5 +1,6 @@
 [
   { "ParameterKey": "LatestAmiId", "ParameterValue": "ami-00de3875b03809ec5" },
+  { "ParameterKey": "SonarQubeDistributionVersion", "ParameterValue": "9.9.4.87374" },
   { "ParameterKey": "SonarQubeEc2InstanceProfileName", "ParameterValue": "test-ec2-login" },
   { "ParameterKey": "EnableCloudFront", "ParameterValue": "true" },
   { "ParameterKey": "CloudFrontVpcOriginPrefixListId", "ParameterValue": "pl-3b927c52" },

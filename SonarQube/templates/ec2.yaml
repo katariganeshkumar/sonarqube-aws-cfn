@@ -1,5 +1,5 @@
 AWSTemplateFormatVersion: '2010-09-09'
-Description: SonarQube EC2 (dev) on Ubuntu — launch template (Docker + SonarQube). Uses an existing IAM instance profile only (no IAM resources in this template).
+Description: SonarQube EC2 (dev) on Ubuntu — native install (zip + OpenJDK 17 + systemd) against RDS PostgreSQL. Uses an existing IAM instance profile only (no IAM in this template).
 
 Parameters:
   AppSubnetIds:
@@ -37,6 +37,11 @@ Parameters:
     AllowedPattern: '^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,127}$'
     Description: EC2 Name tag and launch template name prefix (console display).
 
+  SonarQubeDistributionVersion:
+    Type: String
+    Default: '9.9.4.87374'
+    Description: Community edition zip version (sonarqube-VERSION.zip on binaries.sonarsource.com). Update if the download fails (404/403).
+
 Mappings:
   AmiDevice:
     ubuntu:
@@ -68,12 +73,14 @@ Resources:
                 #!/bin/bash
                 set -euo pipefail
                 export DEBIAN_FRONTEND=noninteractive
-                echo 'vm.max_map_count=262144' > /etc/sysctl.d/99-sonarqube.conf
+                cat > /etc/sysctl.d/99-sonarqube.conf <<'SYSCTL'
+                vm.max_map_count=524288
+                fs.file-max=131072
+                SYSCTL
+                sed -i 's/^[[:space:]]*//' /etc/sysctl.d/99-sonarqube.conf
                 sysctl -p /etc/sysctl.d/99-sonarqube.conf
                 apt-get update -qq
-                apt-get install -y docker.io jq awscli
-                systemctl enable --now docker
-                usermod -aG docker ubuntu || true
+                apt-get install -y openjdk-17-jre-headless unzip curl jq awscli
                 RDS_HOST="${RDS_ADDR}"
                 for i in $(seq 1 90); do
                   if timeout 2 bash -c "</dev/tcp/${!RDS_HOST}/5432" 2>/dev/null; then break; fi
@@ -82,18 +89,61 @@ Resources:
                 SECRET_JSON=$(aws secretsmanager get-secret-value --secret-id "${DB_SECRET_ARN}" --region "${AWS_REGION_VAL}" --query SecretString --output text)
                 DB_USER=$(echo "${!SECRET_JSON}" | jq -r .username)
                 DB_PASS=$(echo "${!SECRET_JSON}" | jq -r .password)
-                docker pull sonarqube:lts-community
-                docker rm -f sonarqube 2>/dev/null || true
-                docker run -d --name sonarqube --restart always \
-                  -p 9000:9000 \
-                  -e SONAR_JDBC_URL="jdbc:postgresql://${RDS_ADDR}:5432/${DB_NAME_VAL}" \
-                  -e SONAR_JDBC_USERNAME="${!DB_USER}" \
-                  -e SONAR_JDBC_PASSWORD="${!DB_PASS}" \
-                  sonarqube:lts-community
+                if ! id sonarqube &>/dev/null; then
+                  useradd --system --home-dir /opt/sonarqube --shell /bin/bash sonarqube
+                fi
+                rm -rf /opt/sonarqube
+                curl -fsSL -A "SonarQube-AWS-CFN/1.0" -o /tmp/sonarqube.zip "https://binaries.sonarsource.com/Distribution/sonarqube/sonarqube-${SQ_VER}.zip"
+                unzip -q /tmp/sonarqube.zip -d /tmp
+                mv "/tmp/sonarqube-${SQ_VER}" /opt/sonarqube
+                rm -f /tmp/sonarqube.zip
+                chown -R sonarqube:sonarqube /opt/sonarqube
+                {
+                  echo ""
+                  echo "# RDS (from user data)"
+                  echo "sonar.jdbc.url=jdbc:postgresql://${RDS_ADDR}:5432/${DB_NAME_VAL}"
+                  echo "sonar.jdbc.username=$DB_USER"
+                  echo "sonar.jdbc.password=$DB_PASS"
+                  echo "sonar.web.port=9000"
+                  echo "# t3.medium - JVM heaps (Elasticsearch requires Xms == Xmx for bootstrap checks)"
+                  echo "sonar.search.javaOpts=-Xms512m -Xmx512m"
+                  echo "sonar.ce.javaOpts=-Xms512m -Xmx512m"
+                  echo "sonar.web.javaOpts=-Xms768m -Xmx768m"
+                } >> /opt/sonarqube/conf/sonar.properties
+                chown sonarqube:sonarqube /opt/sonarqube/conf/sonar.properties
+                chmod 600 /opt/sonarqube/conf/sonar.properties
+                printf '%s\n' \
+                  '[Unit]' \
+                  'Description=SonarQube Server' \
+                  'After=network-online.target systemd-sysctl.service' \
+                  'Wants=network-online.target' \
+                  '' \
+                  '[Service]' \
+                  'Type=simple' \
+                  'User=sonarqube' \
+                  'Group=sonarqube' \
+                  'WorkingDirectory=/opt/sonarqube' \
+                  'Environment=JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64' \
+                  'ExecStart=/opt/sonarqube/bin/linux-x86-64/sonar.sh console' \
+                  'Restart=always' \
+                  'RestartSec=15' \
+                  'LimitNOFILE=65536' \
+                  'LimitNPROC=8192' \
+                  'LimitMEMLOCK=infinity' \
+                  'LimitSTACK=infinity' \
+                  '' \
+                  '[Install]' \
+                  'WantedBy=multi-user.target' \
+                  > /etc/systemd/system/sonarqube.service
+                chmod 0644 /etc/systemd/system/sonarqube.service
+                systemctl daemon-reload
+                systemctl enable sonarqube.service
+                systemctl start sonarqube.service
               - RDS_ADDR: !Ref RdsAddress
                 DB_SECRET_ARN: !Ref DbSecretArn
                 AWS_REGION_VAL: !Ref AWS::Region
                 DB_NAME_VAL: !Ref DbName
+                SQ_VER: !Ref SonarQubeDistributionVersion
 
   SonarQubeInstance:
     Type: AWS::EC2::Instance

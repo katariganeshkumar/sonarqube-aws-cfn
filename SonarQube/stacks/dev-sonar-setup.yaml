@@ -68,6 +68,11 @@ Parameters:
     AllowedPattern: '^[a-zA-Z0-9+=,.@_-]{1,128}$'
     Description: Existing IAM instance profile name for the SonarQube EC2 instance (this stack does not create IAM; role must allow SSM + secretsmanager:GetSecretValue on the RDS secret).
 
+  SonarQubeDistributionVersion:
+    Type: String
+    Default: '9.9.4.87374'
+    Description: SonarQube Community zip version (sonarqube-VERSION.zip on binaries.sonarsource.com). Bump if user data download fails.
+
   PostgresEngineVersion:
     Type: String
     Default: '16.3'
@@ -252,6 +257,7 @@ Resources:
         DbName: !Ref DbName
         SonarQubeEc2InstanceProfileName: !Ref SonarQubeEc2InstanceProfileName
         SonarQubeEc2NameTag: !Sub 'sonarqube-${ResourceEnvironment}'
+        SonarQubeDistributionVersion: !Ref SonarQubeDistributionVersion
 
   AlbCloudFrontNested:
     Type: AWS::CloudFormation::Stack
